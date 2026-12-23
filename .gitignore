@@ -1,0 +1,31 @@
+# Secrets - never commit
+.env
+.env.*
+!.env.example
+
+# Runtime user data (logs, preferences, downloaded voices)
+data/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build and packaging output
+build/
+dist/
+dist_installer/
+*.egg-info/
+
+# Tool caches, editor settings, logs and temporary files
+.pytest_cache/
+.mypy_cache/
+.vscode/
+.idea/
+*.log
+*.tmp

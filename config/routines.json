@@ -1,0 +1,80 @@
+[
+  {
+    "id": "god_morgen",
+    "name": "God morgen",
+    "description": "Åpner VG, Yr og e-posten din",
+    "icon": "☀",
+    "steps": [
+      {
+        "action": "open_url",
+        "params": {
+          "site": "vg"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "yr"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "email"
+        }
+      }
+    ]
+  },
+  {
+    "id": "nettbank_regninger",
+    "name": "Nettbank og regninger",
+    "description": "Åpner banken din, Altinn og Posten",
+    "icon": "🏦",
+    "steps": [
+      {
+        "action": "open_url",
+        "params": {
+          "site": "bank"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "altinn"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "posten"
+        }
+      }
+    ]
+  },
+  {
+    "id": "nyheter_vaer",
+    "name": "Nyheter og vær",
+    "description": "Åpner NRK, VG og Yr i nettleseren",
+    "icon": "📰",
+    "steps": [
+      {
+        "action": "open_url",
+        "params": {
+          "site": "nrk"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "vg"
+        }
+      },
+      {
+        "action": "open_url",
+        "params": {
+          "site": "yr"
+        }
+      }
+    ]
+  }
+]

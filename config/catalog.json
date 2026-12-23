@@ -1,0 +1,381 @@
+{
+  "websites": {
+    "vg": {
+      "url": "https://www.vg.no",
+      "label": "VG",
+      "category": "news"
+    },
+    "nrk": {
+      "url": "https://www.nrk.no",
+      "label": "NRK",
+      "category": "news"
+    },
+    "yr": {
+      "url": "https://www.yr.no",
+      "label": "Yr",
+      "category": "weather"
+    },
+    "dagbladet": {
+      "url": "https://www.dagbladet.no",
+      "label": "Dagbladet",
+      "category": "news"
+    },
+    "tv2": {
+      "url": "https://www.tv2.no",
+      "label": "TV 2",
+      "category": "news"
+    },
+    "aftenposten": {
+      "url": "https://www.aftenposten.no",
+      "label": "Aftenposten",
+      "category": "news"
+    },
+    "finn": {
+      "url": "https://www.finn.no",
+      "label": "Finn.no",
+      "category": "shopping"
+    },
+    "youtube": {
+      "url": "https://www.youtube.com",
+      "label": "YouTube",
+      "category": "media"
+    },
+    "google": {
+      "url": "https://www.google.com",
+      "label": "Google",
+      "category": "search"
+    },
+    "wikipedia": {
+      "url": "https://no.wikipedia.org",
+      "label": "Wikipedia",
+      "category": "reference"
+    },
+    "gmail": {
+      "url": "https://mail.google.com",
+      "label": "Gmail",
+      "category": "email"
+    },
+    "outlook_web": {
+      "url": "https://outlook.live.com",
+      "label": "Outlook",
+      "category": "email"
+    },
+    "online_epost": {
+      "url": "https://webmail.online.no",
+      "label": "Online.no e-post",
+      "category": "email"
+    },
+    "yahoo_mail": {
+      "url": "https://mail.yahoo.com",
+      "label": "Yahoo Mail",
+      "category": "email"
+    },
+    "nav": {
+      "url": "https://www.nav.no",
+      "label": "NAV",
+      "category": "public"
+    },
+    "helsenorge": {
+      "url": "https://www.helsenorge.no",
+      "label": "Helsenorge",
+      "category": "public"
+    },
+    "altinn": {
+      "url": "https://www.altinn.no",
+      "label": "Altinn",
+      "category": "public"
+    },
+    "skatteetaten": {
+      "url": "https://www.skatteetaten.no",
+      "label": "Skatteetaten",
+      "category": "public"
+    },
+    "posten": {
+      "url": "https://www.posten.no",
+      "label": "Posten",
+      "category": "postal"
+    },
+    "postnord": {
+      "url": "https://www.postnord.no",
+      "label": "PostNord",
+      "category": "postal"
+    },
+    "bankid": {
+      "url": "https://www.bankid.no",
+      "label": "BankID",
+      "category": "finance"
+    },
+    "politiet": {
+      "url": "https://www.politiet.no",
+      "label": "Politiet",
+      "category": "public"
+    },
+    "vipps": {
+      "url": "https://vipps.no",
+      "label": "Vipps",
+      "category": "finance"
+    },
+    "telenor": {
+      "url": "https://www.telenor.no",
+      "label": "Telenor",
+      "category": "telecom"
+    },
+    "telia": {
+      "url": "https://www.telia.no",
+      "label": "Telia",
+      "category": "telecom"
+    },
+    "sparebank1": {
+      "url": "https://www.sparebank1.no",
+      "label": "SpareBank 1",
+      "category": "bank"
+    },
+    "dnb": {
+      "url": "https://www.dnb.no",
+      "label": "DNB",
+      "category": "bank"
+    },
+    "nordea": {
+      "url": "https://www.nordea.no",
+      "label": "Nordea",
+      "category": "bank"
+    },
+    "sbanken": {
+      "url": "https://sbanken.no",
+      "label": "Sbanken",
+      "category": "bank"
+    },
+    "danskebank": {
+      "url": "https://danskebank.no",
+      "label": "Danske Bank",
+      "category": "bank"
+    },
+    "outlook_calendar": {
+      "url": "https://outlook.live.com/calendar/",
+      "label": "Outlook Kalender",
+      "category": "calendar"
+    },
+    "google_calendar": {
+      "url": "https://calendar.google.com/",
+      "label": "Google Kalender",
+      "category": "calendar"
+    }
+  },
+  "scam_check_official_sites": [
+    "posten",
+    "postnord",
+    "skatteetaten",
+    "nav",
+    "helsenorge",
+    "altinn",
+    "bankid",
+    "politiet",
+    "vipps",
+    "telenor",
+    "telia",
+    "sparebank1",
+    "dnb",
+    "nordea",
+    "sbanken",
+    "danskebank"
+  ],
+  "settings": {
+    "background": {
+      "uri": "ms-settings:personalization-background",
+      "label": "Bakgrunn"
+    },
+    "display": {
+      "uri": "ms-settings:display",
+      "label": "Skjerm"
+    },
+    "text_size": {
+      "uri": "ms-settings:easeofaccess-display",
+      "label": "Tekststørrelse"
+    },
+    "sound": {
+      "uri": "ms-settings:sound",
+      "label": "Lyd"
+    },
+    "wifi": {
+      "uri": "ms-settings:network-wifi",
+      "label": "Wi-Fi og nettverk"
+    },
+    "bluetooth": {
+      "uri": "ms-settings:bluetooth",
+      "label": "Bluetooth"
+    },
+    "printers": {
+      "uri": "ms-settings:printers",
+      "label": "Skrivere og skannere"
+    },
+    "updates": {
+      "uri": "ms-settings:windowsupdate",
+      "label": "Windows Update"
+    },
+    "storage": {
+      "uri": "ms-settings:storagesense",
+      "label": "Lagring"
+    },
+    "apps": {
+      "uri": "ms-settings:appsfeatures",
+      "label": "Apper"
+    },
+    "default_apps": {
+      "uri": "ms-settings:defaultapps",
+      "label": "Standardapper"
+    },
+    "privacy": {
+      "uri": "ms-settings:privacy",
+      "label": "Personvern"
+    },
+    "accounts": {
+      "uri": "ms-settings:yourinfo",
+      "label": "Kontoer"
+    },
+    "date_time": {
+      "uri": "ms-settings:dateandtime",
+      "label": "Dato og klokkeslett"
+    },
+    "power": {
+      "uri": "ms-settings:powersleep",
+      "label": "Strøm og hvilemodus"
+    },
+    "notifications": {
+      "uri": "ms-settings:notifications",
+      "label": "Varsler"
+    },
+    "passwords": {
+      "uri": "ms-settings:signinoptions",
+      "label": "Passord og pålogging"
+    }
+  },
+  "folders": {
+    "pictures": {
+      "label": "Bilder"
+    },
+    "documents": {
+      "label": "Dokumenter"
+    },
+    "downloads": {
+      "label": "Nedlastinger"
+    },
+    "desktop": {
+      "label": "Skrivebord"
+    },
+    "music": {
+      "label": "Musikk"
+    },
+    "videos": {
+      "label": "Videoer"
+    }
+  },
+  "launchable_apps": {
+    "paint": {
+      "target": "mspaint.exe",
+      "label": "Paint"
+    },
+    "calculator": {
+      "target": "calc.exe",
+      "label": "Kalkulator"
+    },
+    "notepad": {
+      "target": "notepad.exe",
+      "label": "Notisblokk"
+    },
+    "explorer": {
+      "target": "explorer.exe",
+      "label": "Filutforsker"
+    },
+    "snipping_tool": {
+      "target": "ms-screenclip:",
+      "label": "Utklippsverktøy"
+    },
+    "photos": {
+      "target": "ms-photos:",
+      "label": "Bilder-appen"
+    },
+    "edge": {
+      "target": "msedge.exe",
+      "label": "Microsoft Edge"
+    },
+    "chrome": {
+      "target": "chrome.exe",
+      "label": "Google Chrome"
+    },
+    "firefox": {
+      "target": "firefox.exe",
+      "label": "Mozilla Firefox"
+    },
+    "word": {
+      "target": "winword.exe",
+      "label": "Microsoft Word"
+    },
+    "excel": {
+      "target": "excel.exe",
+      "label": "Microsoft Excel"
+    },
+    "outlook": {
+      "target": "outlook.exe",
+      "label": "Outlook"
+    },
+    "spotify": {
+      "target": "spotify:",
+      "label": "Spotify"
+    },
+    "steam": {
+      "target": "steam://open/main",
+      "label": "Steam"
+    },
+    "calendar": {
+      "target": "outlookcal:",
+      "label": "Kalender",
+      "aliases": [
+        "kalender",
+        "kalenderen",
+        "calendar"
+      ]
+    }
+  },
+  "winget_apps": {
+    "steam": {
+      "id": "Valve.Steam",
+      "label": "Steam"
+    },
+    "chrome": {
+      "id": "Google.Chrome",
+      "label": "Google Chrome"
+    },
+    "firefox": {
+      "id": "Mozilla.Firefox",
+      "label": "Mozilla Firefox"
+    },
+    "spotify": {
+      "id": "Spotify.Spotify",
+      "label": "Spotify"
+    },
+    "vlc": {
+      "id": "VideoLAN.VLC",
+      "label": "VLC Media Player"
+    },
+    "zoom": {
+      "id": "Zoom.Zoom",
+      "label": "Zoom"
+    },
+    "discord": {
+      "id": "Discord.Discord",
+      "label": "Discord"
+    },
+    "libreoffice": {
+      "id": "TheDocumentFoundation.LibreOffice",
+      "label": "LibreOffice"
+    },
+    "7zip": {
+      "id": "7zip.7zip",
+      "label": "7-Zip"
+    },
+    "notepadpp": {
+      "id": "Notepad++.Notepad++",
+      "label": "Notepad++"
+    }
+  }
+}
