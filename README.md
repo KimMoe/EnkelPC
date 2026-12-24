@@ -1,6 +1,6 @@
 # EnkelPC
 
-En rolig, trygg og norsk Windows-assistent for både vanlige brukere og deg som vil ha en enklere PC-hverdag.
+En enkel, trygg og norsk Windows-assistent for både vanlige brukere og deg som vil ha en enklere PC-hverdag.
 
 ## Kjør på Windows 11 (Python 3.11)
 
