@@ -631,6 +631,8 @@ class SearchPhotosAction(BaseAction):
         query = str(params.get("query") or "").strip()
         if _BOGUS_PHOTO_QUERY_RE.match(query) or _BOGUS_QUERY_RE.match(query.lower()):
             query = ""
+        # Hidden photos are only included when the request explicitly asked for them.
+        include_hidden = _truthy_param(params.get("include_hidden"))
 
         res = ctx.backend.search_photos(
             year=year,
@@ -642,6 +644,7 @@ class SearchPhotosAction(BaseAction):
             query=query,
             offset=offset,
             limit=limit,
+            include_hidden=include_hidden,
         )
         period_no = _describe_photo_period_no(
             year=year,
@@ -653,7 +656,27 @@ class SearchPhotosAction(BaseAction):
             query=query,
         )
 
+        # Remember this search so a follow-up like "kopier dem til en egen mappe" knows which photos.
+        from platform_layer import photo_search as _ps
+
+        remembered: dict[str, Any] = {}
+        for k, v in (
+            ("year", year),
+            ("year_from", year_from),
+            ("year_to", year_to),
+            ("month", month),
+            ("month_from", month_from),
+            ("month_to", month_to),
+        ):
+            if v is not None:
+                remembered[k] = v
+        if query:
+            remembered["query"] = query
+        if include_hidden:
+            remembered["include_hidden"] = True
+
         if res.total_matches == 0:
+            _ps.clear_last_photo_search()
             if res.scanned_count == 0:
                 msg = (
                     f"Jeg fant ingen bilder i Bilder-mappen din ({res.root_folder}). "
@@ -662,9 +685,8 @@ class SearchPhotosAction(BaseAction):
             else:
                 msg = f"Jeg fant ingen bilder {period_no} i Bilder-mappen din."
                 if res.available_years:
-                    years_str = ", ".join(str(y) for y in res.available_years[:8])
-                    if len(res.available_years) > 8:
-                        years_str += " …"
+                    # Show ALL available years so the user never has to guess (no truncation with …).
+                    years_str = ", ".join(str(y) for y in res.available_years)
                     msg += f"\n\nJeg fant bilder fra disse årene: **{years_str}**."
             return ActionResult(
                 ok=True,
@@ -695,11 +717,19 @@ class SearchPhotosAction(BaseAction):
                 },
             )
 
+        _ps.remember_photo_search(
+            root_folder=res.root_folder,
+            filters=remembered,
+            label=period_no,
+            total_matches=res.total_matches,
+        )
+
         start = offset + 1
         end = offset + len(res.items)
         noun = "bilde" if res.total_matches == 1 else "bilder"
+        hidden_note = " inkludert skjulte bilder" if include_hidden else ""
         lines = [
-            f"Fant **{res.total_matches}** {noun} {period_no} (viser {start}–{end}). "
+            f"Fant **{res.total_matches}** {noun} {period_no}{hidden_note} (viser {start}–{end}). "
             "Klikk på et bilde for å åpne det i full størrelse."
         ]
         if res.cloud_only_count > 0:
@@ -720,6 +750,8 @@ class SearchPhotosAction(BaseAction):
                 search_params[k] = v
         if query:
             search_params["query"] = query
+        if include_hidden:
+            search_params["include_hidden"] = True
 
         return ActionResult(
             ok=True,
@@ -733,3 +765,275 @@ class SearchPhotosAction(BaseAction):
                 "search_params": search_params,
             },
         )
+
+
+_SEASON_MONTHS: dict[str, tuple[int, int]] = {
+    "sommer": (6, 8), "sommeren": (6, 8), "summer": (6, 8),
+    "vår": (3, 5), "våren": (3, 5), "var": (3, 5), "varen": (3, 5), "spring": (3, 5),
+    "høst": (9, 11), "høsten": (9, 11), "host": (9, 11), "hosten": (9, 11), "autumn": (9, 11), "fall": (9, 11),
+    "vinter": (12, 2), "vinteren": (12, 2), "winter": (12, 2),
+}
+
+
+def _format_mb_no(total_bytes: int) -> str:
+    mb = total_bytes / (1024 * 1024)
+    if 0 < mb < 0.1:
+        return "under 0,1"
+    text = f"{mb:.1f}".replace(".", ",")
+    if text.endswith(",0"):
+        text = text[:-2]
+    return text
+
+
+def _truthy_param(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("true", "1", "ja", "yes")
+
+
+def _photos_noun(n: int) -> str:
+    return "bilde" if n == 1 else "bilder"
+
+
+class OrganizePhotosAction(BaseAction):
+    """Level-2: copy (default) or move found photos into ONE subfolder inside Pictures.
+
+    Never deletes, never overwrites, never writes outside the Pictures folder.
+    """
+
+    name = "organize_photos"
+    safety_level = 2
+
+    @staticmethod
+    def _normalize_mode(value: Any) -> str:
+        mode = str(value or "copy").strip().lower()
+        return "move" if mode in ("move", "flytt", "flytte") else "copy"
+
+    @staticmethod
+    def _filters_from_params(params: dict[str, Any]) -> dict[str, Any]:
+        filters: dict[str, Any] = {}
+        for key, lo, hi in (
+            ("year", 1980, 2035),
+            ("year_from", 1980, 2035),
+            ("year_to", 1980, 2035),
+            ("month", 1, 12),
+            ("month_from", 1, 12),
+            ("month_to", 1, 12),
+        ):
+            v = _opt_int_param(params.get(key), lo, hi)
+            if v is not None:
+                filters[key] = v
+        season = str(params.get("season") or "").strip().lower()
+        if season in _SEASON_MONTHS and "month" not in filters and "month_from" not in filters:
+            filters["month_from"], filters["month_to"] = _SEASON_MONTHS[season]
+        query = str(params.get("query") or "").strip()
+        if query and not (_BOGUS_PHOTO_QUERY_RE.match(query) or _BOGUS_QUERY_RE.match(query.lower())):
+            filters["query"] = query
+        if _truthy_param(params.get("include_hidden")):
+            filters["include_hidden"] = True
+        return filters
+
+    def execute(self, params: dict[str, Any], ctx: ActionContext, confirmed: bool = False) -> ActionResult:
+        from platform_layer import photo_search as ps
+
+        mode = self._normalize_mode(params.get("mode"))
+        verb_inf = "flytte" if mode == "move" else "kopiere"
+        pictures_root = Path(ctx.backend.get_known_folder("pictures"))
+
+        filters = self._filters_from_params(params)
+        source_label = ""
+        last = ps.get_last_photo_search()
+        if not filters and last and os_path_same(last.get("root_folder", ""), pictures_root):
+            # Follow-up like "kopier dem ...": reuse the filters of the latest photo search.
+            filters = dict(last.get("filters") or {})
+            source_label = str(last.get("label") or "")
+            if not filters:
+                # The last search had no filters at all -> it covered every photo in Pictures.
+                filters = {"all": True}
+
+        if not filters:
+            return ActionResult(
+                ok=True,
+                message_no=(
+                    f"Hvilke bilder vil du {verb_inf}? Søk først etter bildene, for eksempel "
+                    "«finn alle bilder fra 2015», og si så «kopier dem til en egen mappe for 2015». "
+                    "Du kan også si for eksempel «kopier bildene fra 2015 til en mappe som heter 2015»."
+                ),
+            )
+
+        if not source_label:
+            source_label = _describe_photo_period_no(
+                year=filters.get("year"),
+                year_from=filters.get("year_from"),
+                year_to=filters.get("year_to"),
+                month=filters.get("month"),
+                month_from=filters.get("month_from"),
+                month_to=filters.get("month_to"),
+                query=str(filters.get("query") or ""),
+            )
+
+        folder_raw = str(params.get("folder_name") or params.get("folder") or "").strip()
+        if not folder_raw:
+            if filters.get("year") is not None:
+                folder_raw = str(filters["year"])
+            elif last and not params.get("folder_name"):
+                last_year = (last.get("filters") or {}).get("year")
+                last_filters = {k: v for k, v in (last.get("filters") or {}).items() if k != "include_hidden"}
+                if last_year is not None and {k: v for k, v in filters.items() if k != "include_hidden"} == last_filters:
+                    folder_raw = str(last_year)
+        if not folder_raw:
+            return ActionResult(
+                ok=True,
+                message_no=(
+                    f"Hva skal mappen hete? Si for eksempel «{verb_inf} dem til en mappe som heter Ferie»."
+                ),
+            )
+
+        dest = ps.resolve_pictures_subfolder(pictures_root, folder_raw)
+        if dest is None:
+            return ActionResult(
+                ok=False,
+                message_no=(
+                    f"Jeg kan ikke bruke «{folder_raw}» som mappenavn. Velg et enkelt navn uten "
+                    "skråstrek eller spesialtegn, for eksempel «2015» eller «Ferie 2015». "
+                    "Mappen lages alltid inne i Bilder-mappen din."
+                ),
+                is_warning=True,
+            )
+        folder_name = dest.name
+
+        photos = ps.collect_all_matching_photos(
+            pictures_root,
+            **{k: v for k, v in filters.items() if k not in ("all", "include_hidden")},
+            include_hidden=bool(filters.get("include_hidden")),
+        )
+        if not photos:
+            return ActionResult(
+                ok=True,
+                message_no=(
+                    f"Jeg fant ingen bilder {source_label} i Bilder-mappen din, så det er ingenting å {verb_inf}."
+                ),
+            )
+
+        plan = ps.plan_photo_organize(photos, pictures_root, folder_name, mode=mode)
+        if plan is None:
+            return ActionResult(ok=False, message_no="Jeg klarte ikke å lage en trygg plan for mappen.", is_warning=True)
+
+        n = len(plan.actionable)
+        rel_folder = f"Bilder\\{folder_name}"
+
+        if n == 0:
+            if plan.already_in_dest and not plan.cloud_only:
+                all_n = len(plan.already_in_dest)
+                return ActionResult(
+                    ok=True,
+                    message_no=(
+                        f"Alle de {all_n} bildene {source_label} ligger allerede i mappen `{rel_folder}`. "
+                        "Ingenting trenger å endres."
+                        if all_n != 1
+                        else f"Bildet ligger allerede i mappen `{rel_folder}`. Ingenting trenger å endres."
+                    ),
+                )
+            if plan.cloud_only:
+                return ActionResult(
+                    ok=True,
+                    message_no=(
+                        f"Bildene {source_label} ligger bare i OneDrive-skyen og er ikke lastet ned til PC-en, "
+                        f"så jeg kan ikke {verb_inf} dem nå."
+                    ),
+                )
+            return ActionResult(
+                ok=True,
+                message_no=f"Jeg fant ingen bilder {source_label} som jeg kan {verb_inf}.",
+            )
+
+        notes: list[str] = []
+        if plan.already_in_dest:
+            k = len(plan.already_in_dest)
+            notes.append(
+                f"{k} {_photos_noun(k)} ligger allerede i mappen og blir ikke rørt."
+                if k != 1
+                else "1 bilde ligger allerede i mappen og blir ikke rørt."
+            )
+        if plan.cloud_only:
+            k = len(plan.cloud_only)
+            notes.append(
+                f"{k} {_photos_noun(k)} ligger bare i OneDrive-skyen og hoppes over."
+            )
+
+        if not confirmed:
+            if mode == "move":
+                prompt = (
+                    f"Vil du **flytte** {n} {_photos_noun(n)} til mappen `{rel_folder}`? "
+                    "Bildene flyttes ut av sine gamle mapper (ingen duplikater og ingenting slettes)."
+                )
+                title = f"Flytte {n} {_photos_noun(n)} til {folder_name}?"
+            else:
+                prompt = (
+                    f"Vil du **kopiere** {n} {_photos_noun(n)} til mappen `{rel_folder}` "
+                    f"(ca. {_format_mb_no(plan.total_bytes)} MB ekstra plass)? "
+                    "Originalbildene blir liggende der de er."
+                )
+                title = f"Kopiere {n} {_photos_noun(n)} til {folder_name}?"
+            if notes:
+                prompt += "\n\n" + " ".join(notes)
+            pending = {k: v for k, v in filters.items() if k != "all"}
+            pending["folder_name"] = folder_name
+            pending["mode"] = mode
+            return ActionResult(
+                ok=True,
+                message_no=prompt + "\n\nTrykk **Ja** for å fortsette, eller **Nei** for å avbryte.",
+                requires_confirmation=True,
+                confirmation_title=title,
+                confirmation_prompt=prompt,
+                pending_action=self.name,
+                pending_params=pending,
+                data={"organize_plan": {"count": n, "mode": mode, "folder": folder_name, "total_bytes": plan.total_bytes}},
+            )
+
+        summary = ps.execute_photo_organize(plan)
+        done = int(summary["copied_or_moved"])
+        errors = list(summary["errors"])
+        lines: list[str] = []
+        if done:
+            if mode == "move":
+                lines.append(
+                    f"Ferdig! Jeg flyttet **{done}** {_photos_noun(done)} til mappen `{rel_folder}`. "
+                    "Ingenting ble slettet."
+                )
+            else:
+                lines.append(
+                    f"Ferdig! Jeg kopierte **{done}** {_photos_noun(done)} til mappen `{rel_folder}`. "
+                    "Originalbildene ligger fortsatt der de var."
+                )
+            try:
+                outcome = ctx.backend.open_folder(plan.dest_dir, label=folder_name)
+                if getattr(outcome, "ok", False):
+                    lines.append("Jeg åpnet mappen for deg.")
+            except Exception:
+                pass
+        else:
+            lines.append(f"Jeg klarte dessverre ikke å {verb_inf} bildene til `{rel_folder}`.")
+        skipped_cloud = int(summary["cloud_only_skipped"])
+        if summary["already_in_dest"]:
+            k = int(summary["already_in_dest"])
+            lines.append(f"{k} {_photos_noun(k)} lå allerede i mappen.")
+        if skipped_cloud:
+            lines.append(f"{skipped_cloud} {_photos_noun(skipped_cloud)} i OneDrive-skyen ble hoppet over.")
+        if errors:
+            lines.append(f"{len(errors)} {_photos_noun(len(errors))} kunne ikke behandles.")
+        return ActionResult(
+            ok=done > 0,
+            message_no=" ".join(lines),
+            is_warning=done == 0,
+            data={"organize_summary": {k: v for k, v in summary.items() if k != "results"}, "dest_dir": str(plan.dest_dir)},
+        )
+
+
+def os_path_same(a: Any, b: Any) -> bool:
+    import os
+
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return str(a) == str(b)

@@ -41,11 +41,11 @@ class SanitizeTests(unittest.TestCase):
     def test_redactions(self) -> None:
         s = br.sanitize_report_text
         self.assertNotIn("AIza", s(f"key {FAKE_KEY} end"))
-        self.assertIn("<SKJULT_API_NØKKEL>", s(f"key {FAKE_KEY}"))
+        self.assertIn("[REDACTED]", s(f"key {FAKE_KEY}"))
         self.assertNotIn("sk-abcdefghijklmnop1234", s("x sk-abcdefghijklmnop1234 y"))
         self.assertEqual(s("GEMINI_API_KEY=abc123"), "GEMINI_API_KEY=<SKJULT>")
         self.assertIn("password=<SKJULT>", s("password: hunter2"))
-        self.assertEqual(s("Authorization: Bearer abc.def-123=="), "Authorization: Bearer <SKJULT>")
+        self.assertEqual(s("Authorization: Bearer abc.def-123=="), "Authorization: Bearer [REDACTED]")
         self.assertEqual(s(r"C:\Users\kimar\OneDrive\Bilder"), r"C:\Users\<bruker>\OneDrive\Bilder")
         self.assertEqual(s("/home/kim/app"), "/home/<bruker>/app")
         self.assertEqual(s("mail kim@example.com now"), "mail <e-post> now")
@@ -169,7 +169,7 @@ class WebhookTests(unittest.TestCase):
     def test_redacts_webhook(self) -> None:
         s = br.sanitize_report_text(f"url {HOOK} end\nBUG_REPORT_WEBHOOK_URL=foo")
         self.assertNotIn("abcDEF", s)
-        self.assertIn("<SKJULT_WEBHOOK_URL>", s)
+        self.assertIn("[REDACTED]", s)
         self.assertIn("BUG_REPORT_WEBHOOK_URL=<SKJULT>", s)
         self.assertNotIn("discordapp", br.sanitize_report_text("https://discordapp.com/api/webhooks/1/x"))
 

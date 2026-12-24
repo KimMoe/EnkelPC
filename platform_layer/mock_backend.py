@@ -30,6 +30,9 @@ class MockBackend(PlatformBackend):
         self._current_wifi = "Telia-5GHZ"
         self._saved_wifi = ["Telia-5GHZ", "Telia-1D85CE"]
         self._visible_wifi = ["Telia-5GHZ", "Telia-1D85CE", "Naboens-WiFi"]
+        self._wifi_radio = "on"
+        self._wifi_connected = True  # tests may set False to simulate a manual disconnect
+        self._wifi_details: list | None = None  # optional list of VisibleNetwork for scans
         self._audio_devices: list[AudioOutputDevice] = [
             AudioOutputDevice(
                 device_id="mock-speakers-1",
@@ -183,6 +186,26 @@ class MockBackend(PlatformBackend):
         return ActionOutcome(ok=True, message_no=f"Sendte {file_path.name} til Brother HL-L1242W.")
 
     def get_wifi_status(self) -> WifiStatus:
+        if self._wifi_radio != "on":
+            return WifiStatus(
+                connected=False,
+                ssid="",
+                signal_percent=0,
+                saved_profiles=list(self._saved_wifi),
+                visible_networks=[],
+                details_no="Wi-Fi er slått av.",
+                radio_state=self._wifi_radio,
+            )
+        if not self._wifi_connected or not self._current_wifi:
+            return WifiStatus(
+                connected=False,
+                ssid="",
+                signal_percent=0,
+                saved_profiles=list(self._saved_wifi),
+                visible_networks=list(self._visible_wifi),
+                details_no="Ikke koblet til Wi-Fi akkurat nå.",
+                radio_state=self._wifi_radio,
+            )
         return WifiStatus(
             connected=True,
             ssid=self._current_wifi,
@@ -190,7 +213,27 @@ class MockBackend(PlatformBackend):
             saved_profiles=list(self._saved_wifi),
             visible_networks=list(self._visible_wifi),
             details_no=f"Tilkoblet {self._current_wifi} (100 % signal).",
+            radio_state=self._wifi_radio,
         )
+
+    def scan_visible_wifi_networks(self) -> list:
+        from platform_layer.wifi_select import VisibleNetwork
+
+        if self._wifi_radio != "on":
+            return []
+        if self._wifi_details is not None:
+            return list(self._wifi_details)
+        return [VisibleNetwork(ssid=n) for n in self._visible_wifi]
+
+    def get_wifi_radio_state(self) -> str:
+        return self._wifi_radio
+
+    def turn_on_wifi_radio(self) -> ActionOutcome:
+        self.recorded_actions.append(("turn_on_wifi_radio", self._wifi_radio))
+        if self._wifi_radio in ("off",):
+            self._wifi_radio = "on"
+            self._current_wifi = self._current_wifi or "Telia-5GHZ"
+        return ActionOutcome(ok=self._wifi_radio == "on", message_no="", data={"state": self._wifi_radio})
 
     def plan_wifi_switch(self, target_ssid: str) -> ActionOutcome:
         target = target_ssid.strip()
@@ -210,11 +253,27 @@ class MockBackend(PlatformBackend):
             data={"ssid": target},
         )
 
-    def connect_wifi(self, target_ssid: str) -> ActionOutcome:
-        plan = self.plan_wifi_switch(target_ssid)
-        if not plan.ok:
-            return plan
+    def request_wifi_scan(self) -> bool:
+        self.recorded_actions.append(("request_wifi_scan", ""))
+        return True
+
+    def connect_wifi(self, target_ssid: str, force: bool = False) -> ActionOutcome:
+        if self._wifi_radio != "on":
+            return ActionOutcome(
+                ok=False,
+                message_no="Wi-Fi er slått av.",
+                data={"radio_off": True},
+            )
+        target = target_ssid.strip()
+        if force:
+            if target not in self._saved_wifi:
+                return ActionOutcome(ok=False, message_no="Nettverket er ikke lagret i Windows fra før.")
+        else:
+            plan = self.plan_wifi_switch(target_ssid)
+            if not plan.ok:
+                return plan
         self._current_wifi = target_ssid
+        self._wifi_connected = True
         self.recorded_actions.append(("connect_wifi", target_ssid))
         return ActionOutcome(ok=True, message_no=f"Koblet til Wi-Fi-nettverket «{target_ssid}».")
 

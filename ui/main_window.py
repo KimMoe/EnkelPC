@@ -53,6 +53,7 @@ from ui.theme import build_stylesheet
 
 _WM_HOTKEY = 0x0312
 _HOTKEY_ID = 101
+_ASYNC_LEVEL1_ACTIONS: frozenset[str] = frozenset({"turn_on_wifi"})
 _ASYNC_LEVEL2_ACTIONS: frozenset[str] = frozenset({"install_app", "switch_wifi", "print_document"})
 
 
@@ -126,7 +127,7 @@ class FileSearchWorker(QThread):
 
 
 class ActionWorker(QThread):
-    """Background worker for slow confirmed Level-2 actions (winget install, Wi-Fi switch, print)."""
+    """Background worker for slow actions (Wi-Fi radio on, winget install, Wi-Fi switch, print)."""
 
     action_finished = Signal(object)
 
@@ -136,6 +137,7 @@ class ActionWorker(QThread):
         action_name: str,
         params: dict[str, Any],
         ctx: ActionContext,
+        confirmed: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -143,10 +145,11 @@ class ActionWorker(QThread):
         self._action_name = action_name
         self._params = dict(params)
         self._ctx = ctx
+        self._confirmed = confirmed
 
     def run(self) -> None:
         try:
-            result = self._registry.execute(self._action_name, self._params, self._ctx, confirmed=True)
+            result = self._registry.execute(self._action_name, self._params, self._ctx, confirmed=self._confirmed)
         except Exception as exc:
             result = ActionResult(ok=False, message_no=f"Noe gikk galt under utførelsen: {exc}")
         self.action_finished.emit(result)
@@ -637,6 +640,25 @@ class MainWindow(QMainWindow):
 
         if intent.action == "reply":
             self._say(intent.reply_no)
+            return
+
+        if intent.action in _ASYNC_LEVEL1_ACTIONS:
+            if _is_worker_running(self._action_worker):
+                self._say("Jeg jobber allerede med en annen oppgave. Vent et øyeblikk.")
+                return
+            self._say("Slår på Wi-Fi og kobler til – dette kan ta et lite øyeblikk…")
+            worker = ActionWorker(
+                self.registry,
+                intent.action,
+                intent.params,
+                self._make_context(),
+                confirmed=False,
+                parent=self,
+            )
+            worker.action_finished.connect(self._handle_action_result)
+            self._action_worker = worker
+            worker.finished.connect(lambda w=worker: self._clear_worker("_action_worker", w))
+            worker.start()
             return
 
         result = self.registry.execute(intent.action, intent.params, self._make_context(), confirmed=False)

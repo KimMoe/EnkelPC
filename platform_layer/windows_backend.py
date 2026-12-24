@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import webbrowser
 from ctypes import wintypes
 from pathlib import Path
@@ -116,6 +117,34 @@ def parse_netsh_interfaces(output: str) -> tuple[bool, str, int]:
             if m:
                 signal = int(m.group(1))
     return connected, ssid, signal
+
+
+def parse_netsh_band(output: str) -> str:
+    """Best-effort Wi-Fi band from 'netsh wlan show interfaces' ('' when unknown).
+
+    Uses an explicit Band/Bånd line when present, otherwise infers from the channel number
+    (1-14 = 2.4 GHz, 32-177 = 5 GHz).
+    """
+    channel = None
+    for line in output.splitlines():
+        low = line.lower().strip()
+        if (low.startswith("band") or low.startswith("bånd")) and ":" in line:
+            val = line.split(":", 1)[1].strip().lower()
+            if "2.4" in val or "2,4" in val:
+                return "2,4 GHz"
+            if val.startswith("5"):
+                return "5 GHz"
+            if val.startswith("6"):
+                return "6 GHz"
+        m = re.match(r"^\s*(?:channel|kanal)\s*:\s*(\d+)", line, re.IGNORECASE)
+        if m:
+            channel = int(m.group(1))
+    if channel is not None:
+        if 1 <= channel <= 14:
+            return "2,4 GHz"
+        if 32 <= channel <= 177:
+            return "5 GHz"
+    return ""
 
 
 def parse_netsh_profiles(output: str) -> list[str]:
@@ -348,10 +377,31 @@ class WindowsBackend(PlatformBackend):
         except Exception as exc:
             return ActionOutcome(ok=False, message_no=f"Kunne ikke skrive ut filen: {exc}")
 
+    def get_wifi_radio_state(self) -> str:
+        """Wi-Fi radio state via the Windows Runtime Radios API (read-only)."""
+        from platform_layer.wifi_radio import get_wifi_radio_state
+
+        try:
+            return get_wifi_radio_state()
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
+    def turn_on_wifi_radio(self) -> ActionOutcome:
+        """Turn the Wi-Fi radio on via Windows.Devices.Radios (no admin needed). Never turns it off."""
+        from platform_layer.wifi_radio import turn_on_wifi_radio
+
+        try:
+            info = turn_on_wifi_radio()
+        except Exception as exc:  # noqa: BLE001
+            info = {"state": "unknown", "error": str(exc)}
+        state = info.get("state", "unknown")
+        return ActionOutcome(ok=state == "on", message_no="", data={"state": state, "set": info.get("set", "")})
+
     def get_wifi_status(self) -> WifiStatus:
         """Query current Wi-Fi status via netsh wlan (NEVER calling key=clear)."""
         _, iface_out = self._run_cmd(["netsh", "wlan", "show", "interfaces"])
         connected, ssid, signal = parse_netsh_interfaces(iface_out)
+        radio_state = "on" if connected else self.get_wifi_radio_state()
 
         _, prof_out = self._run_cmd(["netsh", "wlan", "show", "profiles"])
         saved_profiles = parse_netsh_profiles(prof_out)
@@ -359,8 +409,9 @@ class WindowsBackend(PlatformBackend):
         _, net_out = self._run_cmd(["netsh", "wlan", "show", "networks"])
         visible = parse_netsh_networks(net_out)
 
+        band = parse_netsh_band(iface_out) if connected else ""
         details = (
-            f"Tilkoblet {ssid} ({signal} % signal)."
+            f"Tilkoblet {ssid} ({signal} % signal{', ' + band if band else ''})."
             if connected and ssid
             else "Ikke koblet til Wi-Fi akkurat nå."
         )
@@ -371,7 +422,93 @@ class WindowsBackend(PlatformBackend):
             saved_profiles=saved_profiles,
             visible_networks=visible,
             details_no=details,
+            band=band,
+            radio_state=radio_state,
         )
+
+    def get_last_used_wifi_profile(self) -> str:
+        """Most recently connected Wi-Fi profile, from the latest WLAN-AutoConfig event 8001.
+
+        Read-only. Returns '' when the log is unavailable.
+        """
+        from platform_layer.wifi_select import parse_wlan_event_profile
+
+        code, out = self._run_cmd(
+            [
+                "wevtutil",
+                "qe",
+                "Microsoft-Windows-WLAN-AutoConfig/Operational",
+                "/q:*[System[(EventID=8001)]]",
+                "/c:1",
+                "/rd:true",
+                "/f:xml",
+            ]
+        )
+        if code != 0:
+            return ""
+        return parse_wlan_event_profile(out)
+
+    def request_wifi_scan(self) -> bool:
+        """Ask every Wi-Fi interface to scan now via WlanScan (wlanapi.dll). Read-only, asynchronous.
+
+        Returns True when at least one scan request was accepted by Windows.
+        """
+        if sys.platform != "win32":
+            return False
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _InterfaceInfo(ctypes.Structure):
+            _fields_ = [
+                ("InterfaceGuid", _GUID),
+                ("strInterfaceDescription", wintypes.WCHAR * 256),
+                ("isState", ctypes.c_int),
+            ]
+
+        try:
+            api = ctypes.WinDLL("wlanapi")
+            handle = wintypes.HANDLE()
+            negotiated = wintypes.DWORD()
+            if api.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle)) != 0:
+                return False
+            accepted = False
+            try:
+                p_list = ctypes.c_void_p()
+                if api.WlanEnumInterfaces(handle, None, ctypes.byref(p_list)) != 0 or not p_list.value:
+                    return False
+                try:
+                    count = ctypes.cast(p_list, ctypes.POINTER(wintypes.DWORD))[0]
+                    base = p_list.value + 2 * ctypes.sizeof(wintypes.DWORD)
+                    for i in range(count):
+                        info = _InterfaceInfo.from_address(base + i * ctypes.sizeof(_InterfaceInfo))
+                        rc = api.WlanScan(handle, ctypes.byref(info.InterfaceGuid), None, None, None)
+                        # ERROR_BUSY (170) means a scan is already running, which is fine.
+                        if rc in (0, 170):
+                            accepted = True
+                finally:
+                    api.WlanFreeMemory(p_list)
+            finally:
+                api.WlanCloseHandle(handle, None)
+            return accepted
+        except Exception:  # noqa: BLE001
+            return False
+
+    def scan_visible_wifi_networks(self) -> list:
+        """Visible Wi-Fi networks with signal strength and band (netsh ... mode=bssid)."""
+        from platform_layer.wifi_select import VisibleNetwork, parse_netsh_networks_bssid
+
+        _, out = self._run_cmd(["netsh", "wlan", "show", "networks", "mode=bssid"])
+        nets = parse_netsh_networks_bssid(out)
+        if nets:
+            return nets
+        _, plain = self._run_cmd(["netsh", "wlan", "show", "networks"])
+        return [VisibleNetwork(ssid=n) for n in parse_netsh_networks(plain)]
 
     def plan_wifi_switch(self, target_ssid: str) -> ActionOutcome:
         status = self.get_wifi_status()
@@ -397,14 +534,44 @@ class WindowsBackend(PlatformBackend):
             data={"ssid": target},
         )
 
-    def connect_wifi(self, target_ssid: str) -> ActionOutcome:
-        plan = self.plan_wifi_switch(target_ssid)
-        if not plan.ok:
-            return plan
+    def connect_wifi(self, target_ssid: str, force: bool = False) -> ActionOutcome:
+        if force:
+            target = target_ssid.strip()
+            saved = self.get_wifi_status().saved_profiles
+            if target not in saved:
+                return ActionOutcome(
+                    ok=False,
+                    message_no=(
+                        f"Nettverket «{target}» er ikke lagret i Windows fra før. "
+                        "Av sikkerhetshensyn kan EnkelPC bare bytte til allerede lagrede nettverk."
+                    ),
+                )
+        else:
+            plan = self.plan_wifi_switch(target_ssid)
+            if not plan.ok:
+                return plan
         code, out = self._run_cmd(["netsh", "wlan", "connect", f"name={target_ssid}"])
         if code == 0:
             return ActionOutcome(ok=True, message_no=f"Koblet til Wi-Fi-nettverket «{target_ssid}».")
-        return ActionOutcome(ok=False, message_no=f"Kunne ikke bytte Wi-Fi: {out.strip()}")
+        # Never show raw technical (English) errors to the user.
+        from platform_layer.wifi_radio import is_radio_off_error
+
+        if is_radio_off_error(out) or self.get_wifi_radio_state() in ("off", "disabled"):
+            return ActionOutcome(
+                ok=False,
+                message_no=(
+                    "Wi-Fi er slått av på denne PC-en, så jeg fikk ikke byttet nettverk. "
+                    "Skriv «skru på Wi-Fi», så slår jeg det på."
+                ),
+                data={"radio_off": True},
+            )
+        return ActionOutcome(
+            ok=False,
+            message_no=(
+                f"Jeg fikk dessverre ikke byttet til Wi-Fi-nettverket «{target_ssid}» akkurat nå. "
+                "Prøv igjen om litt, eller skriv «åpne Wi-Fi-innstillinger» for å bytte selv."
+            ),
+        )
 
     def set_volume(self, mode: str, level: int | None = None) -> ActionOutcome:
         """Adjust system volume safely via Win32 media keys."""

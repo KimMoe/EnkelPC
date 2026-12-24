@@ -67,7 +67,9 @@ class GeminiSpeechToText(SpeechToTextProvider):
         if not api_key:
             return None
         model = get_gemini_model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        # Send the key in a header, not in the URL query, so errors/URLs never contain it.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        auth_headers = {"x-goog-api-key": api_key}
         body = json.dumps(payload).encode("utf-8")
 
         max_attempts = len(self.RETRY_DELAYS) + 1
@@ -77,7 +79,7 @@ class GeminiSpeechToText(SpeechToTextProvider):
                 try:
                     import requests  # type: ignore[import-not-found]
 
-                    resp = requests.post(url, json=payload, timeout=timeout)
+                    resp = requests.post(url, json=payload, headers=auth_headers, timeout=timeout)
                     if resp.status_code == 200:
                         return resp.json()
                     self._logger.warning("Gemini STT HTTP %s (attempt %d)", resp.status_code, attempt + 1)
@@ -86,13 +88,16 @@ class GeminiSpeechToText(SpeechToTextProvider):
                     req = urllib.request.Request(
                         url,
                         data=body,
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", **auth_headers},
                         method="POST",
                     )
                     with urllib.request.urlopen(req, timeout=timeout) as response:
                         return json.loads(response.read().decode("utf-8"))
             except (urllib.error.URLError, OSError, ValueError, Exception) as exc:
-                self._logger.warning("Gemini STT request error (attempt %d): %s", attempt + 1, exc)
+                from config.redaction import redact_secrets
+
+                self._logger.warning("Gemini STT request error (attempt %d): %s: %s", attempt + 1, type(exc).__name__,
+                                     redact_secrets(str(exc)))
 
             if not retryable or attempt >= len(self.RETRY_DELAYS):
                 break

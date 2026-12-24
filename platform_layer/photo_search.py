@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import re
 import sys
 from dataclasses import dataclass, field
@@ -38,6 +39,31 @@ _CLOUD_ONLY_MASK = (
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
 )
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+# Windows attributes that mark hidden/system files and folders (skipped unless the user asks).
+FILE_ATTRIBUTE_HIDDEN = 0x2
+FILE_ATTRIBUTE_SYSTEM = 0x4
+_HIDDEN_MASK = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+
+
+def is_hidden_or_system(path: str | Path) -> bool:
+    """Return True if *path* is marked hidden or system on Windows (always False elsewhere)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))  # type: ignore[attr-defined]
+    except Exception:
+        return False
+    if attrs == _INVALID_FILE_ATTRIBUTES:
+        return False
+    return bool(attrs & _HIDDEN_MASK)
+
+
+def wants_hidden_photos(text: str) -> bool:
+    """True only when the user explicitly asks for hidden photos ("skjult"/"skjulte"/"skjulte")."""
+    import re as _re
+
+    return bool(_re.search(r"skjult(?:e)?", str(text or "").lower()))
 
 _EXIF_SUBIFD_TAG = 0x8769
 _TAG_DATETIME_ORIGINAL = 36867
@@ -276,9 +302,14 @@ def search_photos_by_date(
     query: str = "",
     offset: int = 0,
     limit: int = 12,
+    include_hidden: bool = False,
 ) -> PhotoSearchResult:
-    """Recursively scan *root_folder* for photos matching the requested date/text filters."""
+    """Recursively scan *root_folder* for photos matching the requested date/text filters.
+
+    Hidden/system files and folders are skipped unless *include_hidden* is True.
+    """
     root = Path(root_folder)
+    include_hidden = bool(include_hidden)
     offset = max(0, int(offset))
     limit = max(1, min(48, int(limit)))
     q = str(query or "").strip().lower()
@@ -305,22 +336,28 @@ def search_photos_by_date(
         kept_dirs: list[str] = []
         for dname in dirnames:
             low = dname.lower()
-            if dname.startswith(".") or dname.startswith("$") or low in _SKIP_DIR_NAMES:
+            if dname.startswith("$") or low in _SKIP_DIR_NAMES:
+                continue
+            if not include_hidden and dname.startswith("."):
                 continue
             full_dir = os.path.join(dirpath, dname)
             if os.path.islink(full_dir):
+                continue
+            if not include_hidden and is_hidden_or_system(full_dir):
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
         for fname in filenames:
-            if fname.startswith("."):
+            if not include_hidden and fname.startswith("."):
                 continue
             ext = os.path.splitext(fname)[1].lower()
             if ext not in PHOTO_EXTENSIONS:
                 continue
             full_path = os.path.join(dirpath, fname)
             if os.path.islink(full_path):
+                continue
+            if not include_hidden and is_hidden_or_system(full_path):
                 continue
 
             scanned_count += 1
@@ -381,3 +418,275 @@ def search_photos_by_date(
         root_folder=str(root),
         available_years=sorted(years_seen, reverse=True),
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# Safe photo organizing: copy (default) or move found photos into ONE subfolder inside Pictures.
+# Never deletes, never overwrites, never leaves the Pictures folder.
+# ---------------------------------------------------------------------------------------------
+
+# Alias kept for readability in the organize helpers.
+is_cloud_only_placeholder = is_onedrive_cloud_only
+
+_ILLEGAL_FOLDER_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_WIN_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+_MAX_FOLDER_NAME_LEN = 80
+_MAX_ORGANIZE_PHOTOS = 5000
+
+# Lightweight session cache of the most recent photo search (for follow-ups like
+# "Kan du kopiere dem i en egen mappe for 2015?").
+LAST_PHOTO_SEARCH: dict[str, Any] = {}
+
+
+def remember_photo_search(
+    *,
+    root_folder: str,
+    filters: dict[str, Any],
+    label: str,
+    total_matches: int,
+) -> None:
+    """Store the filters of the latest photo search (called by SearchPhotosAction)."""
+    LAST_PHOTO_SEARCH.clear()
+    LAST_PHOTO_SEARCH.update(
+        {
+            "root_folder": str(root_folder),
+            "filters": dict(filters),
+            "label": str(label),
+            "total_matches": int(total_matches),
+        }
+    )
+
+
+def get_last_photo_search() -> dict[str, Any] | None:
+    """Return a copy of the latest photo search info, or None if there was none."""
+    return dict(LAST_PHOTO_SEARCH) if LAST_PHOTO_SEARCH else None
+
+
+def clear_last_photo_search() -> None:
+    LAST_PHOTO_SEARCH.clear()
+
+
+def sanitize_subfolder_name(name: str) -> str:
+    """Clean a user folder name into ONE safe subfolder name, or return '' when unsafe.
+
+    Rejects empty names, '.', '..', path separators / traversal, drive letters, leading
+    slashes, illegal Windows characters and reserved device names.
+    """
+    raw = str(name or "").strip().strip("«»\"'“”‘’").strip()
+    if not raw or raw in (".", ".."):
+        return ""
+    if ".." in raw:
+        return ""
+    if raw.startswith(("/", "\\", "~")):
+        return ""
+    if re.match(r"^[A-Za-z]:", raw):
+        return ""
+    if _ILLEGAL_FOLDER_CHARS_RE.search(raw):
+        return ""
+    cleaned = raw.rstrip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return ""
+    if cleaned.split(".")[0].strip().lower() in _RESERVED_WIN_NAMES:
+        return ""
+    if len(cleaned) > _MAX_FOLDER_NAME_LEN:
+        return ""
+    return cleaned
+
+
+def resolve_pictures_subfolder(pictures_root: Path, folder_name: str) -> Path | None:
+    """Return the resolved destination folder only if it lies strictly inside pictures_root."""
+    clean = sanitize_subfolder_name(folder_name)
+    if not clean:
+        return None
+    try:
+        root = Path(pictures_root).resolve()
+        dest = (root / clean).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if dest == root:
+        return None
+    try:
+        rel = dest.relative_to(root)
+    except ValueError:
+        return None
+    # Exactly one level below the Pictures root (never nested, never escaping).
+    if len(rel.parts) != 1 or dest.parent != root:
+        return None
+    return dest
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def collect_all_matching_photos(
+    root_folder: str | Path,
+    *,
+    year: int | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    month: int | None = None,
+    month_from: int | None = None,
+    month_to: int | None = None,
+    query: str = "",
+    include_hidden: bool = False,
+) -> list[PhotoMatch]:
+    """Return ALL photos matching the filters (search_photos_by_date pages at most 48 per call)."""
+    items: list[PhotoMatch] = []
+    offset = 0
+    while True:
+        res = search_photos_by_date(
+            root_folder,
+            year=year,
+            year_from=year_from,
+            year_to=year_to,
+            month=month,
+            month_from=month_from,
+            month_to=month_to,
+            query=query,
+            offset=offset,
+            limit=48,
+            include_hidden=include_hidden,
+        )
+        if not res.items:
+            break
+        items.extend(res.items)
+        offset += len(res.items)
+        if offset >= res.total_matches or offset >= _MAX_ORGANIZE_PHOTOS:
+            break
+    return items
+
+
+@dataclass
+class PhotoOrganizePlan:
+    """Preview of a copy/move operation, shown on the Level-2 confirmation card."""
+
+    mode: str  # "copy" | "move"
+    dest_dir: Path
+    folder_name: str
+    pictures_root: Path
+    actionable: list[PhotoMatch] = field(default_factory=list)
+    already_in_dest: list[PhotoMatch] = field(default_factory=list)
+    cloud_only: list[PhotoMatch] = field(default_factory=list)
+    outside_root: list[PhotoMatch] = field(default_factory=list)
+    total_bytes: int = 0
+
+    @property
+    def total_mb(self) -> float:
+        return self.total_bytes / (1024 * 1024)
+
+
+def plan_photo_organize(
+    photos: list[PhotoMatch],
+    pictures_root: Path,
+    folder_name: str,
+    mode: str = "copy",
+) -> PhotoOrganizePlan | None:
+    """Partition photos into actionable / already in destination / cloud-only. Returns None if unsafe."""
+    mode_norm = str(mode or "copy").strip().lower()
+    if mode_norm not in ("copy", "move"):
+        mode_norm = "copy"
+    dest = resolve_pictures_subfolder(pictures_root, folder_name)
+    if dest is None:
+        return None
+    root = Path(pictures_root).resolve()
+    plan = PhotoOrganizePlan(
+        mode=mode_norm,
+        dest_dir=dest,
+        folder_name=dest.name,
+        pictures_root=root,
+    )
+    seen: set[str] = set()
+    for photo in photos:
+        src = Path(photo.path)
+        key = os.path.normcase(str(src))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            parent = src.parent.resolve()
+            resolved = src.resolve()
+        except (OSError, RuntimeError):
+            plan.outside_root.append(photo)
+            continue
+        if not _is_inside(resolved, root):
+            plan.outside_root.append(photo)
+            continue
+        if parent == dest:
+            plan.already_in_dest.append(photo)
+            continue
+        if photo.is_cloud_only or is_cloud_only_placeholder(src):
+            plan.cloud_only.append(photo)
+            continue
+        plan.actionable.append(photo)
+        try:
+            plan.total_bytes += os.path.getsize(src)
+        except OSError:
+            pass
+    return plan
+
+
+def unique_destination_path(dest_dir: Path, filename: str) -> Path:
+    """Return dest_dir/filename, or dest_dir/<stem>_2<suffix>, _3, ... if the name is taken."""
+    candidate = dest_dir / filename
+    if not candidate.exists():
+        return candidate
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix
+    n = 2
+    while True:
+        candidate = dest_dir / f"{stem}_{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def execute_photo_organize(plan: PhotoOrganizePlan) -> dict[str, Any]:
+    """Carry out a planned copy/move. Never overwrites and never deletes anything."""
+    summary: dict[str, Any] = {
+        "mode": plan.mode,
+        "dest_dir": str(plan.dest_dir),
+        "copied_or_moved": 0,
+        "already_in_dest": len(plan.already_in_dest),
+        "cloud_only_skipped": len(plan.cloud_only),
+        "errors": [],
+        "results": [],
+    }
+    # Re-verify the destination is still strictly inside Pictures right before writing.
+    safe_dest = resolve_pictures_subfolder(plan.pictures_root, plan.folder_name)
+    if safe_dest is None or safe_dest != plan.dest_dir:
+        summary["errors"].append("Ugyldig målmappe.")
+        return summary
+    try:
+        plan.dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        summary["errors"].append(f"Kunne ikke lage mappen: {exc}")
+        return summary
+
+    for photo in plan.actionable:
+        src = Path(photo.path)
+        try:
+            if not src.is_file():
+                summary["errors"].append(f"{photo.name}: filen finnes ikke lenger")
+                continue
+            if is_cloud_only_placeholder(src):
+                summary["cloud_only_skipped"] += 1
+                continue
+            dst = unique_destination_path(plan.dest_dir, src.name)
+            if plan.mode == "move":
+                shutil.move(str(src), str(dst))
+            else:
+                shutil.copy2(src, dst)
+            summary["copied_or_moved"] += 1
+            summary["results"].append(str(dst))
+        except (OSError, shutil.Error) as exc:
+            summary["errors"].append(f"{photo.name}: {exc}")
+    return summary

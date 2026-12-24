@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 import os
 from pathlib import Path
 from typing import Any
@@ -21,10 +22,13 @@ USER_PREFS_PATH = DATA_DIR / "user_prefs.json"
 USER_ROUTINES_PATH = DATA_DIR / "routines.json"
 LOG_PATH = DATA_DIR / "enkelpc.log"
 PINNED_SHORTCUTS_PATH = DATA_DIR / "pinned_shortcuts.json"
+# Log rotation: enkelpc.log plus at most 2 old files (enkelpc.log.1, enkelpc.log.2), ~1 MB each.
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUP_COUNT = 2
 MAX_PINNED_SHORTCUTS = 6
 _PIN_LABEL_MAX = 34
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.9.1"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -52,6 +56,7 @@ ACTION_SAFETY_LEVELS: dict[str, int] = {
     "switch_audio_output": 1,
     "printer_help": 1,
     "network_help": 1,
+    "turn_on_wifi": 1,
     "system_status": 1,
     "find_files": 1,
     "scam_check": 1,
@@ -68,6 +73,7 @@ ACTION_SAFETY_LEVELS: dict[str, int] = {
     "cleanup_pc": 2,
     "list_installed_apps": 1,
     "search_photos": 1,
+    "organize_photos": 2,
     "uninstall_app": 2,
 }
 
@@ -84,6 +90,26 @@ _env_loaded = False
 _logger: logging.Logger | None = None
 
 
+class _SafeRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """RotatingFileHandler that never loses the log stream when rotation fails.
+
+    On Windows, renaming the log fails if another EnkelPC process (or antivirus)
+    keeps the file open. The base class would then leave the stream closed until
+    the next record; here the current file is reopened right away so logging
+    continues, and the record is still written by emit().
+    """
+
+    def doRollover(self) -> None:  # noqa: N802 - logging API name
+        try:
+            super().doRollover()
+        except OSError:
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
 def ensure_data_dir() -> Path:
     """Create the runtime data directory if it does not exist."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -91,7 +117,7 @@ def ensure_data_dir() -> Path:
 
 
 def get_logger() -> logging.Logger:
-    """Return a configured file logger writing to data/enkelpc.log."""
+    """Return a configured file logger writing to data/enkelpc.log (rotated at ~1 MB, 2 backups)."""
     global _logger
     if _logger is not None:
         return _logger
@@ -100,13 +126,25 @@ def get_logger() -> logging.Logger:
     logger = logging.getLogger("enkelpc")
     logger.setLevel(logging.INFO)
     if not logger.handlers:
-        handler = logging.FileHandler(LOG_PATH, encoding="utf-8")
+        handler = _SafeRotatingFileHandler(
+            LOG_PATH,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
         formatter = logging.Formatter(
             "%(asctime)s [%(levelname)s] %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
         handler.setFormatter(formatter)
         logger.addHandler(handler)
+    # Central secret redaction: every record (messages, args, tracebacks) is scrubbed.
+    from config.redaction import RedactingFormatter, install_redaction
+
+    install_redaction(logger)
+    for handler in logger.handlers:
+        if not isinstance(handler.formatter, RedactingFormatter):  # pragma: no cover - safety net
+            handler.setFormatter(RedactingFormatter("%(asctime)s [%(levelname)s] %(message)s"))
     _logger = logger
     return logger
 

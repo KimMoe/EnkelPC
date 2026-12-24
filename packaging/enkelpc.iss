@@ -1,8 +1,8 @@
 ; Inno Setup 6 script for EnkelPC
-; Build with: ISCC.exe /DMyAppVersion=0.9.0 packaging\enkelpc.iss
+; Build with: ISCC.exe /DMyAppVersion=0.9.1 packaging\enkelpc.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.0"
+  #define MyAppVersion "0.9.1"
 #endif
 
 #define MyAppName "EnkelPC"

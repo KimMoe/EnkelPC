@@ -88,6 +88,8 @@ class WifiStatus:
     saved_profiles: list[str] = field(default_factory=list)
     visible_networks: list[str] = field(default_factory=list)
     details_no: str = ""
+    band: str = ""  # e.g. "5 GHz" / "2,4 GHz" when Windows reports it
+    radio_state: str = "unknown"  # "on" | "off" | "disabled" | "no_adapter" | "denied" | "unknown"
 
 
 @dataclass
@@ -290,8 +292,45 @@ class PlatformBackend(ABC):
         """Validate whether target_ssid is a saved, visible Wi-Fi profile."""
 
     @abstractmethod
-    def connect_wifi(self, target_ssid: str) -> ActionOutcome:
-        """Connect to a saved Wi-Fi profile (never exposing credentials)."""
+    def connect_wifi(self, target_ssid: str, force: bool = False) -> ActionOutcome:
+        """Connect to a saved Wi-Fi profile (never exposing credentials).
+
+        force=True skips the "target not visible in the cached scan" check, for automatic
+        reconnect attempts to saved profiles when the scan list is empty or stale.
+        """
+
+    def scan_visible_wifi_networks(self) -> list:
+        """Visible Wi-Fi networks with signal/band (VisibleNetwork objects).
+
+        Default: plain names from get_wifi_status(), without signal or band information.
+        """
+        from platform_layer.wifi_select import VisibleNetwork
+
+        return [VisibleNetwork(ssid=n) for n in self.get_wifi_status().visible_networks]
+
+    def request_wifi_scan(self) -> bool:
+        """Ask the Wi-Fi adapter to scan for nearby networks now (asynchronous, read-only).
+
+        'netsh wlan show networks' only returns the cached scan list, which can be incomplete
+        or empty shortly after a disconnect. Default: not supported.
+        """
+        return False
+
+    def get_last_used_wifi_profile(self) -> str:
+        """Name of the most recently connected saved Wi-Fi profile ('' when unknown)."""
+        return ""
+
+    def get_wifi_radio_state(self) -> str:
+        """Return the Wi-Fi radio state: on / off / disabled / no_adapter / denied / unknown."""
+        return "unknown"
+
+    def turn_on_wifi_radio(self) -> ActionOutcome:
+        """Switch the Wi-Fi radio on (never off). Default: not supported on this platform."""
+        return ActionOutcome(
+            ok=False,
+            message_no="Jeg kan ikke slå på Wi-Fi automatisk på denne maskinen.",
+            data={"state": "unknown"},
+        )
 
     @abstractmethod
     def set_volume(self, mode: str, level: int | None = None) -> ActionOutcome:
@@ -341,8 +380,12 @@ class PlatformBackend(ABC):
         query: str = "",
         offset: int = 0,
         limit: int = 12,
+        include_hidden: bool = False,
     ):
-        """Search photos in the user's Pictures folder by date/EXIF metadata (read-only)."""
+        """Search photos in the user's Pictures folder by date/EXIF metadata (read-only).
+
+        Hidden/system photos are skipped unless include_hidden is True.
+        """
         from platform_layer.photo_search import search_photos_by_date
 
         return search_photos_by_date(
@@ -356,6 +399,7 @@ class PlatformBackend(ABC):
             query=query,
             offset=offset,
             limit=limit,
+            include_hidden=include_hidden,
         )
 
     def list_installed_apps(self) -> list:

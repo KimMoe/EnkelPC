@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,17 @@ from urllib.parse import quote_plus, urlparse
 
 from actions.base import ActionContext, ActionResult, BaseAction
 from platform_layer.base import BROWSER_PASSWORDS_GUIDE_NO, AudioOutputDevice
+from platform_layer.wifi_select import choose_best_saved_network, fallback_saved_profiles
+from platform_layer.wifi_match import (
+    MATCH_ALREADY,
+    MATCH_AMBIGUOUS,
+    MATCH_EMPTY,
+    MATCH_NOT_FOUND,
+    format_profile_list,
+    is_24ghz_request,
+    is_fastest_request,
+    resolve_wifi_request,
+)
 from config.settings import save_user_prefs
 from safety.link_inspector import inspect_text_or_link, resolve_safe_official_site
 from safety.remote_access_guard import REMOTE_ACCESS_WARNING_TEXT, check_remote_access_target
@@ -31,6 +43,24 @@ def _resolve_website_entry(site_key: str, ctx: ActionContext) -> tuple[str, str]
 
 YOUTUBE_SEARCH_URL = "https://www.youtube.com/results?search_query="
 GOOGLE_SEARCH_URL = "https://www.google.com/search?q="
+
+# Allowlisted site search URL templates (verified live 2026-12-23) and Norwegian site labels.
+# site key -> (search URL prefix, label)
+SITE_SEARCH_URLS: dict[str, tuple[str, str]] = {
+    "youtube": (YOUTUBE_SEARCH_URL, "YouTube"),
+    "google": (GOOGLE_SEARCH_URL, "Google"),
+    "finn": ("https://www.finn.no/recommerce/forsale/search?q=", "Finn.no"),
+    "yr": ("https://www.yr.no/nb/s%C3%B8k?q=", "Yr"),
+    "wikipedia": ("https://no.wikipedia.org/w/index.php?search=", "Wikipedia"),
+    "nrk": ("https://www.nrk.no/sok/?q=", "NRK"),
+}
+_SITE_SEARCH_ALIASES: dict[str, str] = {
+    "finn.no": "finn",
+    "yr.no": "yr",
+    "wikipedia.org": "wikipedia",
+    "no.wikipedia.org": "wikipedia",
+    "nrk.no": "nrk",
+}
 
 
 
@@ -123,23 +153,17 @@ class OpenUrlAction(BaseAction):
                 if guard.blocked:
                     return ActionResult(ok=False, message_no=guard.warning_no, is_warning=True)
 
-        # 2a. YouTube search (allowlisted host, query is URL-encoded)
+        # 2a. Site searches on allowlisted hosts (query is URL-encoded, never executed as a command)
         query = str(params.get("query") or "").strip()
-        if site.lower() == "youtube" and query:
-            url = YOUTUBE_SEARCH_URL + quote_plus(query[:200])
+        site_key = site.lower()
+        site_key = _SITE_SEARCH_ALIASES.get(site_key, site_key)
+        if query and site_key in SITE_SEARCH_URLS:
+            prefix, label = SITE_SEARCH_URLS[site_key]
+            url = prefix + quote_plus(query[:200])
             outcome = ctx.backend.open_url(url)
             return ActionResult(
                 ok=outcome.ok,
-                message_no=f"Jeg søkte etter «{query}» på YouTube i nettleseren din." if outcome.ok else outcome.message_no,
-            )
-
-        # 2b. Google search (allowlisted host, query is URL-encoded)
-        if site.lower() == "google" and query:
-            url = GOOGLE_SEARCH_URL + quote_plus(query[:200])
-            outcome = ctx.backend.open_url(url)
-            return ActionResult(
-                ok=outcome.ok,
-                message_no=f"Jeg søkte etter «{query}» på Google i nettleseren din." if outcome.ok else outcome.message_no,
+                message_no=f"Jeg søkte etter «{query}» på {label} i nettleseren din." if outcome.ok else outcome.message_no,
             )
 
         # 2. Known allowlisted site key
@@ -581,43 +605,466 @@ class PrinterHelpAction(BaseAction):
         return ActionResult(ok=True, message_no=status.details_no)
 
 
+
+
+def _radio_state(wifi: Any) -> str:
+    return str(getattr(wifi, "radio_state", "unknown") or "unknown")
+
+
+def _radio_is_off(wifi: Any) -> bool:
+    return _radio_state(wifi) in ("off", "disabled")
+
+
+WIFI_MANUAL_CONNECT_GUIDE_NO = (
+    "Du kan koble til selv: klikk på nettverksikonet nede til høyre ved klokken, "
+    "og velg nettverket du vil bruke."
+)
+
+WIFI_OFF_HINT_NO = "Skriv «skru på Wi-Fi», så slår jeg det på."
+
+WIFI_MANUAL_GUIDE_NO = (
+    "Du kan også slå det på selv: klikk på nettverksikonet nede til høyre ved klokken, "
+    "og klikk på Wi-Fi-knappen slik at den blir blå."
+)
+
+
+def _open_wifi_settings(ctx: ActionContext) -> None:
+    try:
+        ctx.backend.open_setting("ms-settings:network-wifi", "Wi-Fi")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _wifi_connected_sentence(wifi: Any) -> str:
+    band = f", {wifi.band}" if getattr(wifi, "band", "") else ""
+    return f"Du er koblet til Wi-Fi-nettverket «{wifi.ssid}» ({wifi.signal_percent} % signal{band})."
+
+
+def _turn_on_wifi_and_wait(ctx: ActionContext, wait_seconds: float = 12.0) -> tuple[str, Any]:
+    """Turn the Wi-Fi radio on and wait briefly for Windows to auto-connect.
+
+    Returns (radio_state_after, wifi_status_after).
+    """
+    outcome = ctx.backend.turn_on_wifi_radio()
+    state = str((outcome.data or {}).get("state") or "unknown")
+    wifi = ctx.backend.get_wifi_status()
+    if state != "on":
+        return state, wifi
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while not (wifi.connected and wifi.ssid) and time.monotonic() < deadline:
+        time.sleep(1.5)
+        wifi = ctx.backend.get_wifi_status()
+    return state, wifi
+
+
+def _turn_on_failure_message(state: str) -> str:
+    if state == "disabled":
+        return (
+            "Jeg fikk ikke slått på Wi-Fi. Det kan være at flymodus er på, eller at Wi-Fi er slått av "
+            "med en egen bryter på PC-en. " + WIFI_MANUAL_GUIDE_NO + " Jeg har åpnet Wi-Fi-innstillingene for deg."
+        )
+    if state == "denied":
+        return (
+            "Windows tillater ikke at programmer styrer Wi-Fi på denne PC-en. "
+            + WIFI_MANUAL_GUIDE_NO
+            + " Jeg har åpnet Wi-Fi-innstillingene for deg."
+        )
+    if state == "no_adapter":
+        return (
+            "Jeg fant ikke noe Wi-Fi-kort på denne PC-en. Hvis PC-en bruker nettverkskabel, "
+            "er det kabelen som gir internett."
+        )
+    if state == "off":
+        return (
+            "Jeg prøvde å slå på Wi-Fi, men det er fortsatt slått av. Det kan være at flymodus er på. "
+            + WIFI_MANUAL_GUIDE_NO
+            + " Jeg har åpnet Wi-Fi-innstillingene for deg."
+        )
+    return (
+        "Jeg klarte dessverre ikke å slå på Wi-Fi automatisk. "
+        + WIFI_MANUAL_GUIDE_NO
+        + " Jeg har åpnet Wi-Fi-innstillingene for deg."
+    )
+
+
+AUTO_CONNECT_WAIT_SECONDS = 4.0  # short wait for Windows to auto-reconnect before connecting ourselves
+AUTO_CONNECT_VERIFY_SECONDS = 6.0  # wait for the connection to show up after netsh connect
+AUTO_CONNECT_SCAN_SECONDS = 7.0  # poll the visible-network list after requesting a fresh scan
+AUTO_CONNECT_SCAN_INTERVAL = 1.0
+AUTO_CONNECT_FALLBACK_VERIFY_SECONDS = 4.0  # shorter wait per fallback attempt
+AUTO_CONNECT_FALLBACK_LIMIT = 3  # last used + up to 2 other saved profiles
+TURN_ON_RECONNECT_WAIT_SECONDS = 8.0  # wait after switching the radio on, before connecting ourselves
+
+
+def _wait_for_wifi_connection(ctx: ActionContext, wait_seconds: float) -> Any:
+    """Poll the Wi-Fi status until connected or the wait is over. Returns the last status."""
+    wifi = ctx.backend.get_wifi_status()
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while not (wifi.connected and wifi.ssid) and time.monotonic() < deadline:
+        time.sleep(1.5)
+        wifi = ctx.backend.get_wifi_status()
+    return wifi
+
+
+def _scan_visible(ctx: ActionContext, wifi: Any) -> list[Any]:
+    try:
+        scan = getattr(ctx.backend, "scan_visible_wifi_networks", None)
+        visible = list(scan()) if callable(scan) else []
+    except Exception:  # noqa: BLE001
+        visible = []
+    if not visible:
+        visible = list(getattr(wifi, "visible_networks", []) or [])
+    return visible
+
+
+def _request_fresh_scan(ctx: ActionContext) -> None:
+    """Ask Windows for a fresh Wi-Fi scan; the cached list can be empty/stale after a disconnect."""
+    try:
+        request = getattr(ctx.backend, "request_wifi_scan", None)
+        if callable(request):
+            request()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _scan_until_saved_visible(
+    ctx: ActionContext, wifi: Any, saved: list[str], last_used: str
+) -> tuple[list[Any], str, list[str]]:
+    """Request a fresh scan and poll until a saved profile is visible or the time is up.
+
+    Returns (visible, best_saved_profile, visible_saved_profiles).
+    """
+    _request_fresh_scan(ctx)
+    deadline = time.monotonic() + max(0.0, AUTO_CONNECT_SCAN_SECONDS)
+    visible = _scan_visible(ctx, wifi)
+    best, candidates = choose_best_saved_network(saved, visible, last_used=last_used)
+    while not best and time.monotonic() < deadline:
+        time.sleep(AUTO_CONNECT_SCAN_INTERVAL)
+        visible = _scan_visible(ctx, wifi)
+        best, candidates = choose_best_saved_network(saved, visible, last_used=last_used)
+    return visible, best, candidates
+
+
+def _try_connect(ctx: ActionContext, profile: str, force: bool, verify_seconds: float) -> Any | None:
+    """Try to connect to a saved profile and verify it. Returns the connected status or None."""
+    try:
+        if force:
+            outcome = ctx.backend.connect_wifi(profile, force=True)
+        else:
+            outcome = ctx.backend.connect_wifi(profile)
+    except TypeError:
+        # Backends that do not support the force flag.
+        try:
+            outcome = ctx.backend.connect_wifi(profile)
+        except Exception:  # noqa: BLE001
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if outcome is None or not outcome.ok:
+        return None
+    wifi_after = _wait_for_wifi_connection(ctx, verify_seconds)
+    if wifi_after.connected and wifi_after.ssid:
+        return wifi_after
+    return None
+
+
+def _switch_hint(others: list[str]) -> str:
+    if not others:
+        return ""
+    return (
+        "\nVil du heller bruke et annet nettverk, si for eksempel «bytt nettverk til "
+        + others[0]
+        + "» – jeg spør alltid før jeg bytter."
+    )
+
+
+class TurnOnWifiAction(BaseAction):
+    """Turn the Wi-Fi radio back on and reconnect (Level 1: harmless, never turns Wi-Fi off).
+
+    If the radio is on but the PC is not connected to any network (e.g. after a manual
+    disconnect, where Windows does not reconnect by itself), it connects automatically to the
+    best saved network that is in range. This only uses networks already saved in Windows.
+
+    Works offline, so it is also reachable through the local router when the AI service
+    cannot be contacted (for example when Wi-Fi itself is off).
+    """
+
+    name = "turn_on_wifi"
+    safety_level = 1
+
+    def execute(self, params: dict[str, Any], ctx: ActionContext, confirmed: bool = False) -> ActionResult:
+        wifi = ctx.backend.get_wifi_status()
+        state = _radio_state(wifi)
+        if wifi.connected and wifi.ssid:
+            return ActionResult(
+                ok=True,
+                message_no="Wi-Fi er allerede på. " + _wifi_connected_sentence(wifi),
+            )
+        if state == "no_adapter":
+            return ActionResult(ok=False, message_no=_turn_on_failure_message(state))
+
+        turned_on = False
+        if state != "on":
+            state_after, wifi = _turn_on_wifi_and_wait(ctx, wait_seconds=TURN_ON_RECONNECT_WAIT_SECONDS)
+            if state_after != "on":
+                _open_wifi_settings(ctx)
+                return ActionResult(ok=False, message_no=_turn_on_failure_message(state_after), is_warning=True)
+            turned_on = True
+            if wifi.connected and wifi.ssid:
+                return ActionResult(ok=True, message_no="Jeg har slått på Wi-Fi. " + _wifi_connected_sentence(wifi))
+        else:
+            # Radio already on but disconnected: give Windows a few seconds to reconnect by itself.
+            wifi = _wait_for_wifi_connection(ctx, AUTO_CONNECT_WAIT_SECONDS)
+            if wifi.connected and wifi.ssid:
+                return ActionResult(ok=True, message_no="Wi-Fi er på. " + _wifi_connected_sentence(wifi))
+
+        return self._auto_connect(ctx, wifi, turned_on)
+
+    def _auto_connect(self, ctx: ActionContext, wifi: Any, turned_on: bool) -> ActionResult:
+        intro = "Jeg har slått på Wi-Fi" if turned_on else "Wi-Fi er på"
+        saved = list(wifi.saved_profiles)
+        if not saved:
+            return ActionResult(
+                ok=True,
+                message_no=(
+                    intro + ", men PC-en er ikke koblet til noe Wi-Fi-nettverk, og jeg fant ingen "
+                    "lagrede Wi-Fi-nettverk på denne PC-en. " + WIFI_MANUAL_CONNECT_GUIDE_NO
+                ),
+            )
+        last_used = ""
+        try:
+            getter = getattr(ctx.backend, "get_last_used_wifi_profile", None)
+            if callable(getter):
+                last_used = str(getter() or "")
+        except Exception:  # noqa: BLE001
+            last_used = ""
+
+        # 1) Fresh scan, then poll for a few seconds until a saved network shows up.
+        _visible, best, candidates = _scan_until_saved_visible(ctx, wifi, saved, last_used)
+
+        tried: list[str] = []
+        if best:
+            tried.append(best)
+            wifi_after = _try_connect(ctx, best, force=False, verify_seconds=AUTO_CONNECT_VERIFY_SECONDS)
+            if wifi_after is None:
+                # The connect path refuses targets missing from its own cached visible list,
+                # which can lag behind the fresh scan. Retry the same saved profile anyway.
+                wifi_after = _try_connect(ctx, best, force=True, verify_seconds=AUTO_CONNECT_FALLBACK_VERIFY_SECONDS)
+            if wifi_after is not None:
+                others = [c for c in candidates if c.lower() != wifi_after.ssid.lower()]
+                msg = f"{intro}, og PC-en er koblet til «{wifi_after.ssid}»."
+                return ActionResult(ok=True, message_no=msg + _switch_hint(others))
+
+        # 2) Fallback: the scan can be empty or stale, so try the most likely saved profiles
+        #    anyway (last used first). Connecting to a saved profile is harmless.
+        fallback = [
+            p
+            for p in fallback_saved_profiles(saved, last_used=last_used, limit=AUTO_CONNECT_FALLBACK_LIMIT)
+            if p.lower() not in {t.lower() for t in tried}
+        ]
+        for profile in fallback:
+            tried.append(profile)
+            wifi_after = _try_connect(ctx, profile, force=True, verify_seconds=AUTO_CONNECT_FALLBACK_VERIFY_SECONDS)
+            if wifi_after is not None:
+                others = [s for s in saved if s.lower() != wifi_after.ssid.lower()][:1]
+                msg = f"{intro}, og PC-en er koblet til «{wifi_after.ssid}»."
+                return ActionResult(ok=True, message_no=msg + _switch_hint(others))
+
+        if not best:
+            return ActionResult(
+                ok=True,
+                message_no=(
+                    intro + ", men PC-en er ikke koblet til noe Wi-Fi-nettverk, og jeg fikk ikke koblet "
+                    "til noen av de lagrede nettverkene. Kanskje ingen av dem er innenfor rekkevidde "
+                    "akkurat nå."
+                    + _saved_profiles_sentence(saved)
+                    + "\n" + WIFI_MANUAL_CONNECT_GUIDE_NO
+                ),
+                is_warning=True,
+            )
+
+        others = [c for c in candidates if c.lower() != best.lower()]
+        msg = (
+            f"{intro}, men jeg fikk dessverre ikke koblet PC-en til «{best}» automatisk. "
+            "Prøv igjen om litt, eller " + WIFI_MANUAL_CONNECT_GUIDE_NO[0].lower() + WIFI_MANUAL_CONNECT_GUIDE_NO[1:]
+        )
+        if others:
+            msg += "\nDu kan også prøve et annet nettverk, si for eksempel «bytt nettverk til " + others[0] + "»."
+        return ActionResult(ok=False, message_no=msg, is_warning=True)
+
+
+def _saved_profiles_sentence(saved: list[str]) -> str:
+    """Norwegian sentence listing the saved Wi-Fi profiles ('' when there are none)."""
+    if not saved:
+        return ""
+    return " Lagrede Wi-Fi-nettverk på denne PC-en: " + format_profile_list(saved) + "."
+
+
 class NetworkHelpAction(BaseAction):
-    """Report Wi-Fi status and available saved profiles."""
+    """Report Wi-Fi status: connected network, signal/band, and saved profiles (Level 1)."""
 
     name = "network_help"
     safety_level = 1
 
     def execute(self, params: dict[str, Any], ctx: ActionContext, confirmed: bool = False) -> ActionResult:
         wifi = ctx.backend.get_wifi_status()
-        extra = ""
+        if wifi.connected and wifi.ssid:
+            msg = _wifi_connected_sentence(wifi)
+        elif _radio_is_off(wifi):
+            msg = "Wi-Fi er slått av på denne PC-en. " + WIFI_OFF_HINT_NO
+            if wifi.saved_profiles:
+                msg += "\nLagrede Wi-Fi-nettverk på denne PC-en: " + format_profile_list(wifi.saved_profiles) + "."
+            return ActionResult(ok=True, message_no=msg)
+        else:
+            msg = "PC-en er ikke koblet til Wi-Fi akkurat nå."
         if wifi.saved_profiles:
-            extra = " Lagrede nettverk: " + ", ".join(wifi.saved_profiles) + "."
-        return ActionResult(ok=True, message_no=wifi.details_no + extra)
+            msg += "\nLagrede Wi-Fi-nettverk på denne PC-en: " + format_profile_list(wifi.saved_profiles) + "."
+            others = [p for p in wifi.saved_profiles if not (wifi.connected and p.lower() == wifi.ssid.lower())]
+            if others:
+                msg += (
+                    "\nVil du bytte, kan du si for eksempel «bytt nettverk til "
+                    + others[0]
+                    + "» – jeg spør alltid før jeg bytter."
+                )
+        else:
+            msg += "\nJeg fant ingen lagrede Wi-Fi-nettverk på denne PC-en."
+        return ActionResult(ok=True, message_no=msg)
 
 
 class SwitchWifiAction(BaseAction):
-    """Level-2 action: switch to an already saved, visible Wi-Fi profile after confirmation."""
+    """Level-2 action: switch to an already saved, visible Wi-Fi profile after confirmation.
+
+    The requested name is matched fuzzily against the saved profiles ("telia 5g" -> "Telia-5GHZ"),
+    and "fastest"/"raskeste"/bare "5g" picks the saved 5 GHz profile. The confirmation card always
+    shows the exact resolved profile name.
+    """
 
     name = "switch_wifi"
     safety_level = 2
 
     def execute(self, params: dict[str, Any], ctx: ActionContext, confirmed: bool = False) -> ActionResult:
-        ssid = str(params.get("ssid") or "").strip()
-        plan = ctx.backend.plan_wifi_switch(ssid)
-        if not plan.ok:
-            return ActionResult(ok=False, message_no=plan.message_no)
-        if not confirmed:
+        requested = str(params.get("ssid") or params.get("network") or "").strip()
+        wifi = ctx.backend.get_wifi_status()
+        saved = list(wifi.saved_profiles)
+
+        if confirmed:
+            # After confirmation the pending params already hold the exact resolved profile name.
+            resolved = str(params.get("ssid") or "").strip()
+            exact = [p for p in saved if p == resolved] or [p for p in saved if p.lower() == resolved.lower()]
+            if not exact:
+                return ActionResult(
+                    ok=False,
+                    message_no=f"Nettverket «{resolved}» er ikke lagret på denne PC-en lenger, så jeg byttet ikke."
+                    + _saved_profiles_sentence(saved),
+                )
+            prefix = ""
+            if _radio_is_off(ctx.backend.get_wifi_status()):
+                # Wi-Fi was switched off: turn the radio on first, then continue the switch.
+                state_after, _wifi_after = _turn_on_wifi_and_wait(ctx, wait_seconds=6.0)
+                if state_after != "on":
+                    _open_wifi_settings(ctx)
+                    return ActionResult(ok=False, message_no=_turn_on_failure_message(state_after), is_warning=True)
+                prefix = "Jeg slo på Wi-Fi først. "
+            outcome = ctx.backend.connect_wifi(exact[0])
+            if not outcome.ok and (outcome.data or {}).get("radio_off"):
+                state_after, _wifi_after = _turn_on_wifi_and_wait(ctx, wait_seconds=6.0)
+                if state_after == "on":
+                    prefix = "Jeg slo på Wi-Fi først. "
+                    outcome = ctx.backend.connect_wifi(exact[0])
+                else:
+                    _open_wifi_settings(ctx)
+                    return ActionResult(ok=False, message_no=_turn_on_failure_message(state_after), is_warning=True)
+            return ActionResult(ok=outcome.ok, message_no=(prefix + outcome.message_no) if outcome.ok else outcome.message_no)
+
+        if not saved:
+            return ActionResult(
+                ok=False,
+                message_no=(
+                    "Jeg fant ingen lagrede Wi-Fi-nettverk på denne PC-en. "
+                    "EnkelPC kan bare bytte til nettverk som allerede er lagret i Windows."
+                ),
+            )
+
+        match = resolve_wifi_request(
+            requested,
+            saved,
+            current_ssid=wifi.ssid,
+            connected=wifi.connected,
+            visible_networks=list(wifi.visible_networks),
+        )
+        shown = requested.strip("«»\"'?.!, ")
+
+        if match.status == MATCH_EMPTY:
+            return ActionResult(ok=False, message_no="Jeg fant ingen lagrede Wi-Fi-nettverk på denne PC-en.")
+        if match.status == MATCH_ALREADY:
+            return ActionResult(
+                ok=True,
+                message_no=f"Du er allerede koblet til Wi-Fi-nettverket «{match.profile}».",
+            )
+        if match.status == MATCH_AMBIGUOUS:
+            if requested and is_fastest_request(requested):
+                intro = "Jeg klarte ikke å finne ett tydelig raskt (5 GHz) nettverk blant de lagrede. "
+            else:
+                intro = f"Jeg fant flere lagrede nettverk som kan passe til «{shown}». "
+            return ActionResult(
+                ok=True,
+                message_no=intro
+                + "Hvilket vil du bruke: "
+                + format_profile_list(match.candidates)
+                + "? Si for eksempel «bytt nettverk til "
+                + match.candidates[0]
+                + "».",
+            )
+        if match.status == MATCH_NOT_FOUND:
+            if not shown:
+                intro = "Hvilket Wi-Fi-nettverk vil du bytte til? "
+            else:
+                intro = f"Jeg fant ikke noe lagret Wi-Fi-nettverk som ligner på «{shown}». "
+            return ActionResult(
+                ok=True,
+                message_no=intro
+                + "Dette er de lagrede Wi-Fi-nettverkene på denne PC-en: "
+                + format_profile_list(saved)
+                + ". Si for eksempel «bytt nettverk til "
+                + saved[0]
+                + "».",
+            )
+
+        target = match.profile
+        if _radio_is_off(wifi):
+            # The radio is off, so nothing is visible. Offer the switch; Wi-Fi is turned on after confirmation.
             return ActionResult(
                 ok=True,
                 requires_confirmation=True,
-                confirmation_title="Bytte Wi-Fi-nettverk?",
-                confirmation_prompt=f"Vil du at jeg skal koble PC-en til det lagrede Wi-Fi-nettverket «{ssid}»?",
+                confirmation_title="Slå på Wi-Fi og bytte nettverk?",
+                confirmation_prompt=f"Wi-Fi er slått av. Vil du at jeg slår på Wi-Fi og bytter til «{target}»?",
                 pending_action=self.name,
-                pending_params={"ssid": ssid},
-                message_no=f"Bekreft at du vil bytte til Wi-Fi-nettverket «{ssid}».",
+                pending_params={"ssid": target},
+                message_no=(
+                    f"Wi-Fi er slått av på denne PC-en. Jeg fant det lagrede nettverket «{target}». "
+                    "Bekreft, så slår jeg på Wi-Fi og bytter til det."
+                ),
             )
-        outcome = ctx.backend.connect_wifi(ssid)
-        return ActionResult(ok=outcome.ok, message_no=outcome.message_no)
+        plan = ctx.backend.plan_wifi_switch(target)
+        if not plan.ok:
+            return ActionResult(ok=False, message_no=plan.message_no + _saved_profiles_sentence(saved))
+        note = ""
+        if (
+            shown
+            and shown.lower() not in (target.lower(), "fastest")
+            and not is_fastest_request(shown)
+            and not is_24ghz_request(shown)
+        ):
+            note = f" («{shown}»)"
+        return ActionResult(
+            ok=True,
+            requires_confirmation=True,
+            confirmation_title="Bytte Wi-Fi-nettverk?",
+            confirmation_prompt=f"Vil du bytte Wi-Fi til «{target}»?",
+            pending_action=self.name,
+            pending_params={"ssid": target},
+            message_no=f"Jeg fant det lagrede nettverket «{target}»{note}. Bekreft at du vil bytte til det.",
+        )
 
 
 class SystemStatusAction(BaseAction):

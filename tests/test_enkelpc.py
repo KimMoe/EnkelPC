@@ -1719,9 +1719,13 @@ class VoiceAndSpeechTests(unittest.TestCase):
             def json(self) -> dict:
                 return self._body
 
-        def fake_post(url: str, json: dict, timeout: int):
+        def fake_post(url: str, json: dict, timeout: int, headers: dict | None = None):
             calls["count"] += 1
             self.assertIn("generateContent", url)
+            # The API key must travel in a header, never in the URL query string.
+            self.assertNotIn("key=", url)
+            self.assertNotIn("fake-key", url)
+            self.assertEqual((headers or {}).get("x-goog-api-key"), "fake-key")
             parts = json["contents"][0]["parts"]
             self.assertEqual(parts[1]["inline_data"]["mime_type"], "audio/wav")
             if calls["count"] == 1:

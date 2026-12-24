@@ -46,8 +46,14 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 
 def sanitize_report_text(text: str) -> str:
-    """Remove secrets, user names in profile paths and email addresses."""
-    out = text or ""
+    """Remove secrets, user names in profile paths and email addresses.
+
+    Secrets (configured AI key, key=... query parameters, x-goog-api-key, Google keys,
+    Bearer tokens, Discord webhooks) are removed by the central redaction function first.
+    """
+    from config.redaction import redact_secrets
+
+    out = redact_secrets(text or "")
     for pattern, repl in _PATTERNS:
         out = pattern.sub(repl, out)
     # Also hide the current login name if it appears anywhere else.
@@ -67,13 +73,40 @@ def _pyside_version() -> str:
         return "ukjent"
 
 
+def _read_log_lines(path: Path) -> list[str]:
+    """Read a log file as lines; return [] when missing or unreadable."""
+    try:
+        if not path.is_file():
+            return []
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
 def _log_tail(path: Path, max_lines: int) -> str:
-    if not path.exists():
+    """Return the last *max_lines* log lines.
+
+    The log is rotated (enkelpc.log, enkelpc.log.1, enkelpc.log.2). When the current
+    file has fewer than *max_lines* lines (e.g. just after a rotation), older lines
+    are taken from the rotated files, newest backup first.
+    """
+    path = Path(path)
+    rotated = [path.with_name(path.name + f".{i}") for i in (1, 2)]
+    if not path.exists() and not any(p.exists() for p in rotated):
         return "(ingen loggfil funnet)"
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
     except OSError as exc:
-        return f"(kunne ikke lese loggen: {exc})"
+        lines = []
+        if not any(p.exists() for p in rotated):
+            return f"(kunne ikke lese loggen: {exc})"
+    if len(lines) < max_lines:
+        for old_path in rotated:
+            if len(lines) >= max_lines:
+                break
+            older = _read_log_lines(old_path)
+            if older:
+                lines = older[-(max_lines - len(lines)):] + lines
     return "\n".join(lines[-max_lines:]) if lines else "(loggen er tom)"
 
 

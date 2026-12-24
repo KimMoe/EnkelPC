@@ -170,7 +170,7 @@ def is_explain_screen_request(user_text: str) -> bool:
 
 
 # Words that clearly mean a Wi-Fi / wireless network change
-_WIFI_WORDS = ("wifi", "wi-fi", "trådløst", "trådløs", "nettverk", "nettet", "5g", "5ghz", "2.4", "telia", "telenor")
+_WIFI_WORDS = ("wifi", "wi-fi", "trådløst", "trådløs", "nettverk", "nettverket", "nettverkene", "nettet", "5g", "5ghz", "2.4", "telia", "telenor")
 
 # Hardware / peripherals: "koble til <these>" is NEVER a Wi-Fi switch
 _HARDWARE_WORDS = (
@@ -205,25 +205,153 @@ def is_direct_question(text: str) -> bool:
     return any(lower.startswith(op + " ") for op in _QUESTION_OPENERS)
 
 
+_WIFI_SWITCH_VERB_RE = re.compile(
+    r"\b(?:bytt(?:e|er)?|skift(?:e|er)?|endre(?:r)?|koble(?:r)?|kople(?:r)?)\b",
+    re.IGNORECASE,
+)
+# Leading words in the target that are not part of the network name
+_WIFI_TARGET_LEAD_RE = re.compile(
+    r"^(?:(?:til|det|den|nettverket|nettverk|nettet|nett|wifi|wi-fi|wi|fi|trådløse|trådløst)\s+)+",
+    re.IGNORECASE,
+)
+_WIFI_TARGET_TAIL_RE = re.compile(
+    r"(?:\s+(?:for meg|takk|please|nå|da|igjen|gjerne))+$|[\s?.!,;:]+$",
+    re.IGNORECASE,
+)
+
+
 def extract_wifi_switch_target(text: str) -> str | None:
-    """Return the SSID only when the user explicitly asks to switch Wi-Fi network."""
+    """Return the requested Wi-Fi network only when the user explicitly asks to switch Wi-Fi.
+
+    Supports multi-word names ("telia 5g") and descriptive targets ("det raskeste jeg har",
+    "5G-nettet"). The returned text is later matched fuzzily against the saved profiles.
+    """
     raw = (text or "").strip()
     lower = raw.lower()
-    m = re.search(r"(?:bytt|koble|kople)\s+(?:(?:wifi|wi-fi|nett|nettet|nettverket|trådløst(?:\s+nett)?)\s+)?til\s+(?:(?:nettverket|wifi|wi-fi|nettet)\s+)?([\w\-.]+)", raw, re.IGNORECASE)
-    if not m:
+    verb = _WIFI_SWITCH_VERB_RE.search(raw)
+    if not verb:
         return None
-    ssid = m.group(1)
-    target_lower = lower[m.start(1):]
-    if _has_word(target_lower, _HARDWARE_WORDS) or _has_word(lower, _HARDWARE_WORDS):
+    til = re.search(r"\btil\b", raw[verb.end():], re.IGNORECASE)
+    if not til:
         return None
-    has_wifi_word = _has_word(lower, _WIFI_WORDS)
+    target = raw[verb.end() + til.end():].strip()
+    prev = None
+    while target and prev != target:
+        prev = target
+        target = _WIFI_TARGET_TAIL_RE.sub("", target).strip()
+    target = target.strip("«»\"'")
+    prev = None
+    while target and prev != target:
+        prev = target
+        target = _WIFI_TARGET_LEAD_RE.sub("", target).strip()
+    if not target:
+        return None
+    if _has_word(lower, _HARDWARE_WORDS):
+        return None
+    has_wifi_word = _has_word(lower, _WIFI_WORDS) or bool(
+        re.search(r"\b(?:raskeste|beste|5\s*ghz|5g-nettet)\b", lower)
+    )
     # How-to / can-I questions without Wi-Fi words are questions, not commands
     if not has_wifi_word and (is_direct_question(raw) or re.search(r"\bkobler\b", lower)):
         return None
     # "bytt til X" / "koble til X" without Wi-Fi words: only SSID-like targets (contain digit, dash or uppercase)
-    if not has_wifi_word and not re.search(r"[0-9\-A-Z]", ssid):
+    if not has_wifi_word and not re.search(r"[0-9\-A-ZÆØÅ]", target):
         return None
-    return ssid
+    # Never treat non-network targets as Wi-Fi
+    if re.search(r"\b(?:modus|bakgrunn|språk|lyd|tema|dark|light)\b", target.lower()):
+        return None
+    # Generic words ("koble til wifi", "koble meg til nettet") are not a network name.
+    if is_generic_wifi_target(target):
+        return None
+    return target
+
+
+_GENERIC_WIFI_TARGET_RE = re.compile(
+    r"^(?:(?:wifi|wi-fi|wi fi|wlan|nettet|nett|internett(?:et)?|trådløst|trådløse|trådløst nett|"
+    r"nettverk(?:et)?|wifi-nettverk(?:et)?|wi-fi-nettverk(?:et)?)"
+    r"(?:\s+(?:nett|nettet|nettverk(?:et)?))?)[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def is_generic_wifi_target(target: str) -> bool:
+    """True when a switch target is only a generic word like "wifi", "nettet" or "internett"."""
+    t = " ".join(str(target or "").lower().split()).strip(' «»"\'')
+    return bool(t) and bool(_GENERIC_WIFI_TARGET_RE.match(t))
+
+
+def is_wifi_status_request(text: str) -> bool:
+    """True when the user asks about Wi-Fi/internet status rather than switching or opening settings."""
+    lower = " ".join(str(text or "").lower().split())
+    if not any(w in lower for w in ("wifi", "wi-fi", "internett", "nettstatus", "er jeg på nett", "nettverk", "nettet")):
+        return False
+    if "innstilling" in lower:
+        return False
+    if extract_wifi_switch_target(text):
+        return False
+    if lower.startswith(("hvordan ", "hvorfor ")):
+        return False
+    return True
+
+
+# --- Site searches (Finn.no, Yr, Wikipedia, NRK) -------------------------------------------
+_SITE_SEARCH_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("finn", r"finn(?:\.no)?"),
+    ("yr", r"yr(?:\.no)?"),
+    ("wikipedia", r"wikipedia(?:\.org)?"),
+    ("nrk", r"nrk(?:\.no)?"),
+)
+_SITE_SEARCH_VERBS = (
+    "søk", "søke", "søker", "let", "lete", "leter", "kikke", "kikk", "kikker", "se etter",
+    "finn", "finne", "finner", "slå opp", "slår opp", "finn fram", "finn frem",
+)
+
+
+def match_site_search(text: str) -> "RoutedIntent | None":
+    """Detect 'search for X on Finn/Yr/Wikipedia/NRK' and return open_url with site + query."""
+    raw = " ".join(str(text or "").split()).strip()
+    lower = raw.lower()
+    if not raw or lower.startswith(("hvordan ", "hvorfor ")):
+        return None
+    for site_key, site_pat in _SITE_SEARCH_PATTERNS:
+        # Site must be mentioned as a place: "på finn", "hos yr", "i wikipedia", or as a domain "finn.no"
+        m_site = re.search(
+            rf"(?:\b(?:på|hos|i|inne\s+på|fra)\s+(?P<site1>{site_pat})\b|\b(?P<site2>{site_key}\.(?:no|org))\b)",
+            lower,
+        )
+        if not m_site:
+            continue
+        if not any(re.search(rf"\b{re.escape(v)}\b", lower) for v in _SITE_SEARCH_VERBS):
+            continue
+        before = raw[: m_site.start()]
+        after = raw[m_site.end():]
+        query = before
+        # Remove leading polite phrases / verbs
+        query = re.sub(
+            r"^(?:(?:kan|kunne|vil|ville)\s+du\s+)?(?:(?:jeg|vi)\s+)?(?:(?:vil|ville|ønsker|har\s+lyst)\s+(?:gjerne\s+)?(?:å\s+)?)?"
+            r"(?:(?:inn\s+og|inn\s+å)\s+)?",
+            "",
+            query,
+            flags=re.IGNORECASE,
+        )
+        query = re.sub(
+            r"^(?:(?:søk|søke|let|lete|kikke|kikk|se|finn|finne|slå\s+opp|slår\s+opp)\s+)?"
+            r"(?:(?:etter|på|opp|fram|frem)\s+)?",
+            "",
+            query,
+            flags=re.IGNORECASE,
+        )
+        query = query.strip(" ?.!,;:«»\"'")
+        # Trailing filler after the site ("for meg", "takk")
+        if not query:
+            m_after = re.match(r"^\s*(?:etter\s+)?(.+)$", after.strip(" ?.!,"))
+            if m_after:
+                query = m_after.group(1)
+        query = re.sub(r"\s+(?:for meg|takk|please)$", "", query, flags=re.IGNORECASE).strip(" ?.!,;:«»\"'")
+        if not query or query.lower() in ("noe", "ting", site_key):
+            return RoutedIntent(action="open_url", params={"site": site_key})
+        return RoutedIntent(action="open_url", params={"site": site_key, "query": query})
+    return None
 
 
 def match_google_request(text: str) -> "RoutedIntent | None":
@@ -318,6 +446,103 @@ def extract_audio_output_target(text: str) -> str | None:
     return None
 
 
+# --- Organize photos: copy (default) / move found photos into a subfolder of Pictures ----------
+_ORGANIZE_PHOTO_WORDS_RE = re.compile(r"\b(?:bilder|bildene|bildet|foto|fotos|fotografier|dem|disse)\b")
+_ORGANIZE_MOVE_RE = re.compile(r"\b(?:flytt|flytte|flytter)\b")
+_ORGANIZE_COPY_RE = re.compile(
+    r"\b(?:kopier|kopiere|kopierer|kopi|legg|legge|samle|samler)\b"
+)
+_ORGANIZE_MAKE_FOLDER_RE = re.compile(r"\b(?:lag|lage|opprett|opprette)\b.{0,30}\bmappe\b")
+_ORGANIZE_FOLDER_RE = re.compile(r"\b(?:mappe|mappen|mappa|undermappe)\b")
+_ORGANIZE_FOLDER_TAIL_RE = re.compile(
+    r"(?:\s+(?:i|inne\s+i|under)\s+(?:bilder|bildene|bilder-mappen|bildemappen|pictures|mappen\s+bilder))?"
+    r"(?:\s+(?:for\s+meg|takk|please|nå|da|også))*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_folder_candidate(name: str) -> str:
+    cand = " ".join(str(name or "").split()).strip()
+    prev = None
+    while cand and prev != cand:
+        prev = cand
+        cand = cand.strip(" ?.!,;:«»\"'“”")
+        cand = _ORGANIZE_FOLDER_TAIL_RE.sub("", cand).strip()
+    cand = re.sub(r"^(?:som\s+heter|heter|kalt|med\s+navnet|navn)\s+", "", cand, flags=re.IGNORECASE)
+    return cand.strip(" ?.!,;:«»\"'“”")
+
+
+def extract_organize_folder_name(text: str) -> str:
+    """Extract the requested subfolder name from an organize-photos sentence ('' if none given)."""
+    raw = " ".join(str(text or "").split())
+    patterns = (
+        r"\b(?:som\s+heter|heter|kalt|med\s+navnet)\s+(.+)$",
+        r"\bmappe\s+for\s+(.+)$",
+        r"\b(?:til|i|inn\s+i)\s+(?:en\s+|den\s+)?(?:ny\s+|egen\s+|nye\s+)?(?:mappe|mappen|mappa|undermappe)\s+(?!for\b|som\b|i\b)(.+)$",
+        r"\b(?:egen|ny)\s+mappe\s+(?!for\b|som\b)(.+)$",
+    )
+    for pat in patterns:
+        m = re.search(pat, raw, flags=re.IGNORECASE)
+        if m:
+            cand = _clean_folder_candidate(m.group(1))
+            if cand and cand.lower() not in ("bilder", "bildene", "dem", "disse"):
+                return cand
+    return ""
+
+
+def match_organize_photos(text: str) -> "RoutedIntent | None":
+    """Detect requests to copy/move photos into a separate folder inside Pictures."""
+    raw = " ".join(str(text or "").split()).strip()
+    lower = raw.lower()
+    if not raw or lower.startswith(("hvordan ", "hvorfor ", "kan jeg ", "kan man ", "går det an")):
+        return None
+    if not _ORGANIZE_FOLDER_RE.search(lower):
+        return None
+    is_move = bool(_ORGANIZE_MOVE_RE.search(lower))
+    is_copy = bool(_ORGANIZE_COPY_RE.search(lower))
+    is_make = bool(_ORGANIZE_MAKE_FOLDER_RE.search(lower))
+    if not (is_move or is_copy or is_make):
+        return None
+    if not _ORGANIZE_PHOTO_WORDS_RE.search(lower):
+        return None
+    # Never hijack documents/files unless photos are mentioned
+    if re.search(r"\b(?:dokument|dokumenter|dokumentene|filer|filene)\b", lower) and not re.search(
+        r"\bbilde", lower
+    ):
+        return None
+
+    params: dict[str, Any] = {"mode": "move" if is_move else "copy"}
+    folder = extract_organize_folder_name(raw)
+    if folder:
+        params["folder_name"] = folder
+
+    pronoun_follow_up = bool(re.search(r"\b(?:dem|disse)\b", lower)) and not re.search(
+        r"\b(?:bilder|bildene|bildet|foto|fotos)\b[^?.!]*?\bfra\b", lower
+    )
+    m_range = re.search(r"\bfra\s+(199\d|20[0-3]\d)\s*(?:til|-|–)\s*(199\d|20[0-3]\d)\b", lower)
+    m_from = re.search(r"\b(?:bilder|bildene|bildet|foto|fotos|fotografier)\b[^?.!]*?\bfra\s+(?:\w+\s+){0,2}?(199\d|20[0-3]\d)\b", lower)
+    if m_range:
+        params["year_from"], params["year_to"] = int(m_range.group(1)), int(m_range.group(2))
+    elif m_from:
+        params["year"] = int(m_from.group(1))
+        month_map = {
+            "januar": 1, "februar": 2, "mars": 3, "april": 4, "mai": 5, "juni": 6,
+            "juli": 7, "august": 8, "september": 9, "oktober": 10, "november": 11, "desember": 12,
+        }
+        for word, num in month_map.items():
+            if re.search(rf"\b{word}\b", lower):
+                params["month"] = num
+                break
+        if "month" not in params:
+            if re.search(r"\b(?:sommer|sommeren)\b", lower):
+                params["month_from"], params["month_to"] = 6, 8
+            elif re.search(r"\b(?:vinter|vinteren)\b", lower):
+                params["month_from"], params["month_to"] = 12, 2
+    if pronoun_follow_up and "year" not in params and "year_from" not in params:
+        params["use_last_search"] = True
+    return RoutedIntent(action="organize_photos", params=params)
+
+
 def match_everyday_fallback(raw: str) -> RoutedIntent | None:
     """Conservative offline fallback rules for the 4 everyday helper features."""
     lower = " ".join(str(raw or "").lower().split()).strip()
@@ -348,6 +573,11 @@ def match_everyday_fallback(raw: str) -> RoutedIntent | None:
         lower,
     ):
         return RoutedIntent(action="list_installed_apps")
+
+    # 1a1. Copy/move found photos into a subfolder of Pictures (before photo search, which also matches years)
+    organize_intent = match_organize_photos(raw)
+    if organize_intent is not None:
+        return organize_intent
 
     # 1a2. Photo search by year / month / season (explicit offline fallback)
     if re.search(r"\b(?:bilder|bildene|foto|fotos|fotografier)\b", lower):
@@ -422,11 +652,131 @@ def match_everyday_fallback(raw: str) -> RoutedIntent | None:
     return None
 
 
+# --- Turn Wi-Fi back on (offline-capable) ---------------------------------------------------
+_WIFI_ON_NET_WORDS = (
+    r"wi-?fi|wifi|trådløst(?:\s+nettverk)?|trådløse\s+nettverk(?:et)?|internett(?:et)?|nettverk(?:et)?|"
+    r"nettet|nett|wlan"
+)
+_TURN_ON_WIFI_RES: tuple[re.Pattern[str], ...] = (
+    # "skru på wifi", "slå på wi-fi igjen", "kan du skru på nettet", "aktivere trådløst"
+    re.compile(
+        r"\b(?:skru|slå|slar|skrur|sett|sette|aktivere?|aktiverer|starte?)\s+(?:på\s+)?(?:igjen\s+)?"
+        r"(?:på\s+)?(?:det\s+|den\s+)?(?:" + _WIFI_ON_NET_WORDS + r")\b(?:\s+igjen)?"
+    ),
+    # "få på nettet igjen", "få wifi på", "få internett tilbake"
+    re.compile(
+        r"\bfå\s+(?:på\s+)?(?:" + _WIFI_ON_NET_WORDS + r")(?:\s+(?:på|igjen|tilbake))*\b"
+    ),
+    # "koble til nett", "koble meg til internett igjen", "koble på wifi" (no named network after)
+    re.compile(
+        r"\b(?:koble|kople|koble\s+meg|tilkoble)\s+(?:meg\s+)?(?:til|på)\s+(?:" + _WIFI_ON_NET_WORDS + r")"
+        r"(?:\s+igjen)?\s*[?.!]*$"
+    ),
+    # "bytt til wifi", "bytt nettverk til nettet" (generic target only; named SSIDs are switches)
+    re.compile(
+        r"\b(?:bytt|bytte|skift|skifte)\s+(?:nettverk(?:et)?\s+)?til\s+(?:"
+        + _WIFI_ON_NET_WORDS
+        + r")(?:\s+(?:nett|nettet|nettverk(?:et)?))?\s*[?.!]*$"
+    ),
+    # "jeg har ikke internett", "jeg har mistet nettet", "wifi er borte", "internett virker ikke"
+    re.compile(
+        r"\b(?:har\s+ikke|ikke\s+noe|mistet|mister|mangler|får\s+ikke)\s+(?:" + _WIFI_ON_NET_WORDS + r")\b"
+    ),
+    re.compile(
+        r"\b(?:" + _WIFI_ON_NET_WORDS + r")\s+(?:er\s+|har\s+)?(?:borte|forsvunnet|nede|virker\s+ikke|"
+        r"fungerer\s+ikke|er\s+slått\s+av|er\s+skrudd\s+av|er\s+av|slått\s+av|skrudd\s+av)\b"
+    ),
+)
+_WIFI_OFF_REQUEST_RE = re.compile(
+    r"\b(?:skru|slå|slar|skrur|sett|koble|kople)\s+(?:av\s+)?(?:wifi|wi-fi|trådløst|nettet|nettverk(?:et)?|internett)\s+av\b"
+    r"|\b(?:skru|slå|koble|kople)\s+av\s+(?:wifi|wi-fi|trådløst|nettet|nettverk(?:et)?|internett)\b"
+    r"|\bflymodus\b"
+)
+
+
+def is_turn_on_wifi_request(text: str) -> bool:
+    """True when the user wants Wi-Fi / the internet connection turned (back) on.
+
+    Never matches requests to switch to a NAMED network ("koble til telia 5g"), requests to turn
+    Wi-Fi OFF, settings pages, or how-to questions ("hvordan slår jeg på wifi?").
+    """
+    lower = " ".join(str(text or "").lower().split()).strip()
+    if not lower:
+        return False
+    if lower.startswith(("hvordan ", "hvorfor ", "hva er ", "hva betyr ")):
+        return False
+    if "innstilling" in lower:
+        return False
+    if _WIFI_OFF_REQUEST_RE.search(lower):
+        return False
+    if _has_word(lower, _HARDWARE_WORDS) and not re.search(r"\bwi-?fi\b|trådløs", lower):
+        return False
+    if extract_wifi_switch_target(text):
+        return False
+    return any(rx.search(lower) for rx in _TURN_ON_WIFI_RES)
+
+
 def route_command_locally(
     user_text: str,
     routines: list[dict[str, Any]] | None = None,
 ) -> RoutedIntent:
     """Parse a Norwegian user request into an allowlisted action without needing Gemini."""
+    intent = _route_command_locally_core(user_text, routines=routines)
+    return apply_hidden_photos_rule(intent, user_text)
+
+
+_HIDDEN_WORD_RE = re.compile(r"\bskjult(?:e)?\b")
+_PHOTO_WORD_RE = re.compile(r"\b(?:bilder|bildene|bildet|foto|fotos|fotografier|bilde)")
+
+
+def asks_for_hidden_photos(text: str) -> bool:
+    """True only when the user explicitly mentions hidden photos ("skjult"/"skjulte" + photo word)."""
+    lower = " ".join(str(text or "").lower().split())
+    return bool(_HIDDEN_WORD_RE.search(lower)) and bool(_PHOTO_WORD_RE.search(lower))
+
+
+def apply_hidden_photos_rule(intent: RoutedIntent, user_text: str) -> RoutedIntent:
+    """Hidden photos are shown only when explicitly requested.
+
+    - search_photos gets include_hidden=True only if the text mentions hidden photos.
+    - "vis skjulte bilder" (no year) becomes a photo search including hidden photos.
+    - organize_photos gets include_hidden=True only if the text itself asks for hidden photos;
+      otherwise the action reuses the remembered last-search filters.
+    """
+    wants_hidden = asks_for_hidden_photos(user_text)
+    if intent.action == "search_photos":
+        params = dict(intent.params)
+        if wants_hidden:
+            params["include_hidden"] = True
+        else:
+            params.pop("include_hidden", None)
+        intent.params = params
+        return intent
+    if intent.action == "organize_photos":
+        params = dict(intent.params)
+        if wants_hidden:
+            params["include_hidden"] = True
+        else:
+            params.pop("include_hidden", None)
+        intent.params = params
+        return intent
+    if wants_hidden and intent.action in ("open_folder", "reply", "find_files"):
+        lower = " ".join(str(user_text or "").lower().split())
+        if lower.startswith(("hvordan ", "hvorfor ", "hva er ")):
+            return intent
+        if intent.action == "open_folder" and intent.params.get("folder") != "pictures":
+            return intent
+        if re.search(r"\b(?:kopier|kopiere|flytt|flytte|slett|slette|skjul)\b", lower):
+            return intent
+        return RoutedIntent(action="search_photos", params={"include_hidden": True}, reply_no=intent.reply_no, source=intent.source)
+    return intent
+
+
+def _route_command_locally_core(
+    user_text: str,
+    routines: list[dict[str, Any]] | None = None,
+) -> RoutedIntent:
+    """Inner offline router (see route_command_locally)."""
     raw = str(user_text or "").strip()
     if not raw:
         return RoutedIntent(action="reply", reply_no="Skriv hva du vil gjøre, så hjelper jeg deg.")
@@ -514,6 +864,15 @@ def route_command_locally(
             return RoutedIntent(action="printer_help", params={"open_settings": True})
         return RoutedIntent(action="printer_help")
 
+    # 7b. Site search on Finn.no / Yr / Wikipedia / NRK ("søk etter brukt sofa på finn")
+    site_search = match_site_search(raw)
+    if site_search is not None:
+        return site_search
+
+    # 7c. Turn Wi-Fi back on (works offline: "skru på wifi", "kan du koble til nett", ...)
+    if is_turn_on_wifi_request(raw):
+        return RoutedIntent(action="turn_on_wifi")
+
     # 8. Wi-Fi switch or status (only when the user clearly means a Wi-Fi network)
     wifi_ssid = extract_wifi_switch_target(raw)
     if wifi_ssid:
@@ -521,6 +880,12 @@ def route_command_locally(
     if any(w in lower for w in ("wifi", "wi-fi", "internett", "nettstatus", "er jeg på nett", "nettverk")):
         if "innstilling" in lower:
             return RoutedIntent(action="open_setting", params={"setting": "wifi"})
+        if lower.startswith(("hvordan ", "hvorfor ")):
+            pass  # how-to questions are answered, not turned into a status check
+        else:
+            return RoutedIntent(action="network_help")
+    # "bytt nettverk" without a target: show the Wi-Fi status and saved networks
+    if _WIFI_SWITCH_VERB_RE.search(lower) and _has_word(lower, ("nettverk", "nettverket", "wifi", "wi-fi", "nettet")):
         return RoutedIntent(action="network_help")
 
     # 8a. Conservative offline fallback for everyday helper features

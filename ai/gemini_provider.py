@@ -11,7 +11,19 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
-from ai.local_router import RoutedIntent, is_explain_screen_request, route_command_locally
+from ai.local_router import (
+    asks_for_hidden_photos,
+    match_organize_photos,
+    RoutedIntent,
+    extract_wifi_switch_target,
+    is_explain_screen_request,
+    is_generic_wifi_target,
+    is_turn_on_wifi_request,
+    is_wifi_status_request,
+    match_site_search,
+    route_command_locally,
+)
+from platform_layer.wifi_match import is_fastest_request
 from config.settings import get_gemini_api_key, get_gemini_model, get_logger
 from safety.link_inspector import inspect_text_or_link, resolve_safe_official_site
 from safety.remote_access_guard import check_remote_access_target
@@ -50,9 +62,9 @@ def build_command_system_prompt(now: datetime | None = None) -> str:
         "Bruk alltid denne eksakte ukedagen og datoen når brukeren spør hvilken dag eller dato det er. "
         "Svar KUN som gyldig JSON med feltene: action, params, reply_no. "
         "Tillatte actions: reply_only, open_url, open_setting, open_folder, launch_app, audio_control, switch_audio_output, "
-        "pay_bills, printer_help, network_help, switch_wifi, system_status, find_files, run_routine, "
+        "pay_bills, printer_help, network_help, switch_wifi, turn_on_wifi, system_status, find_files, run_routine, "
         "scam_check, remote_access_warning, install_app, power_action, save_preference, "
-        "close_hung_app, empty_recycle_bin, cleanup_pc, list_installed_apps, uninstall_app, search_photos, screenshot_for_family. "
+        "close_hung_app, empty_recycle_bin, cleanup_pc, list_installed_apps, uninstall_app, search_photos, organize_photos, screenshot_for_family. "
         "VIKTIGSTE REGEL: Når brukeren stiller et direkte spørsmål (allmennkunnskap, klokkeslett/dato, "
         "hvordan man gjør noe, feilsøking eller PC-hjelp – f.eks. «hva er klokken i London nå?», "
         "«kan jeg koble til webcam på pc?», «hvordan tar man skjermbilde?», "
@@ -74,6 +86,20 @@ def build_command_system_prompt(now: datetime | None = None) -> str:
         "«jeg mistet lyden i headsettet») – bruk da reply_only. "
         "switch_wifi KUN når brukeren tydelig vil bytte trådløst nettverk (params {\"ssid\": \"...\"}) – aldri for "
         "webcam, skriver, bluetooth eller annet utstyr. "
+        "Oppgi nettverksnavnet slik brukeren sa det, med alle ord "
+        "(f.eks. «kan du bytte nettverket til telia 5g» -> {\"ssid\": \"telia 5g\"}, «kan du bytte nettverket mitt til Moes» -> {\"ssid\": \"Moes\"}). "
+        "Hvis brukeren vil bytte til det raskeste/beste nettverket eller bare «5G-nettet» uten å nevne et navn "
+        "(f.eks. «kan du bytte nettverket mitt til det raskeste jeg har», «bytt til 5G-nettet»), bruk switch_wifi med "
+        "params {\"ssid\": \"fastest\"} – ikke reply_only. EnkelPC finner selv riktig lagret nettverk og spør alltid om bekreftelse. "
+        "Hvis brukeren vil bytte nettverk uten å si hvilket (f.eks. «kan du bytte det for meg» etter prat om Wi-Fi), bruk network_help "
+        "slik at brukeren ser de lagrede nettverkene. "
+        "Bruk network_help (IKKE open_setting) når brukeren vil sjekke Wi-Fi, internett eller nettverk, vite hvilket nettverk PC-en er på, "
+        "eller se hvilke Wi-Fi-nettverk som er lagret (f.eks. «Sjekk Wi-Fi», «hvilket wifi er jeg på», «sjekk internett», "
+        "«hvilke wifi-nettverk har jeg»). network_help viser tilkoblet nettverk, signal og lagrede nettverk. "
+        "Bruk turn_on_wifi (params {}) når brukeren vil skru på Wi-Fi eller koble til nett/internett igjen uten å nevne et bestemt nettverksnavn "
+        "(f.eks. «skru på wifi», «slå på wi-fi», «kan du koble til nett», «koble til wifi», «koble meg til nettet»). "
+        "Bruk ALDRI switch_wifi med et generelt ord som «wifi» eller «nettet», og ikke network_help når brukeren ber om å skru på eller koble til. "
+        "Bruk open_setting med {\"setting\": \"wifi\"} KUN når brukeren uttrykkelig vil åpne Wi-Fi-/nettverksinnstillingene. "
         "Hvis brukeren vil åpne kalenderen (også oppfølginger som «kan du åpne den?» etter prat om kalender), "
         "velg launch_app med params {\"app\": \"calendar\"} – aldri open_setting for kalender. "
         "Godkjente apper for launch_app (params {\"app\": \"...\"}): calculator, paint, notepad, explorer, "
@@ -90,6 +116,14 @@ def build_command_system_prompt(now: datetime | None = None) -> str:
         "For run_routine: params {\"routine_id\": \"<rutine-id>\"}. "
         "For scam_check: params {\"text\": \"<innlimt tekst/lenke eller tom streng>\"}. "
         "Hvis brukeren vil betale regninger/fakturaer, velg pay_bills (åpner nettbanken). "
+        "Hvis brukeren vil søke etter noe på Finn.no, Yr, Wikipedia eller NRK, velg open_url med params "
+        "{\"site\": \"finn\"|\"yr\"|\"wikipedia\"|\"nrk\", \"query\": \"<søkeord>\"} slik at søket åpnes direkte. "
+        "Eksempler: «Jeg vil kikke etter brukt sofa på finn» -> {\"site\": \"finn\", \"query\": \"brukt sofa\"}; "
+        "«kan du søke etter brukt sofa på finn.no for meg» -> {\"site\": \"finn\", \"query\": \"brukt sofa\"}; "
+        "«søk etter vær i Bergen på yr» -> {\"site\": \"yr\", \"query\": \"Bergen\"}; "
+        "«slå opp kong Harald på wikipedia» -> {\"site\": \"wikipedia\", \"query\": \"kong Harald\"}; "
+        "«søk etter dagsrevyen på nrk» -> {\"site\": \"nrk\", \"query\": \"dagsrevyen\"}. "
+        "Uten søkeord (f.eks. «åpne finn») brukes bare {\"site\": \"finn\"}. "
         "Hvis brukeren vil se/søke etter video på YouTube, velg open_url med params {\"site\": \"youtube\", \"query\": \"<søkeord>\"}; "
         "bruk aldri open_folder videos for YouTube. "
         "Bruk open_folder KUN når brukeren tydelig vil åpne/se sin egen lokale mappe uten dato/årstall (f.eks. «jeg vil se bildene mine», «åpne bilder-mappen», «åpne nedlastinger»). "
@@ -98,6 +132,15 @@ def build_command_system_prompt(now: datetime | None = None) -> str:
         "«bilder fra sommeren 2016» -> {\"year\": 2016, \"month_from\": 6, \"month_to\": 8}; «bilder fra julen 2022» -> {\"year\": 2022, \"month\": 12}; "
         "«bilder fra 2018 til 2020» -> {\"year_from\": 2018, \"year_to\": 2020}; «vis de 12 neste bildene fra 2016» -> {\"year\": 2016, \"offset\": 12, \"limit\": 12}. "
         "Sett ALDRI «next», «neste», «flere» eller «bilder» i query på search_photos – bruk offset og limit. "
+        "Skjulte bilder og videoer hoppes over som standard i search_photos. Sett {\"include_hidden\": true} KUN når brukeren uttrykkelig ber om å vise/ta med skjulte bilder eller videoer "
+        "(f.eks. «vis også skjulte bilder fra 2015» -> {\"year\": 2015, \"include_hidden\": true}). Utelat alltid include_hidden ellers. "
+        "Bruk organize_photos når brukeren vil kopiere eller flytte bilder (ofte bildene fra forrige bildesøk) inn i en egen mappe inne i Bilder-mappen. "
+        "params: mode (\"copy\" som standard; \"move\" KUN når brukeren tydelig sier flytt/flytte), folder_name (navnet på den nye mappen), og eventuelt year, year_from, year_to, month, season, include_hidden (KUN true hvis brukeren uttrykkelig nevner skjulte bilder). "
+        "Hvis brukeren sier «dem», «disse» eller «disse bildene» uten årstall, utelat år – da brukes forrige bildesøk automatisk. Si ALDRI at du ikke kan kopiere eller flytte bilder. "
+        "Eksempler på organize_photos: «Kan du kopiere dem i en egen mappe for 2015 i bilder?» -> {\"mode\": \"copy\", \"folder_name\": \"2015\"}; "
+        "«Flytt bildene fra 2015 til en mappe som heter 2015» -> {\"mode\": \"move\", \"folder_name\": \"2015\", \"year\": 2015}; "
+        "«Lag en egen mappe for disse bildene som heter Ferie 2015» -> {\"mode\": \"copy\", \"folder_name\": \"Ferie 2015\"}. "
+        "organize_photos kopierer som standard (originalene blir liggende), flytter bare når brukeren ber om det, sletter aldri noe og overskriver aldri filer, og spør alltid brukeren om bekreftelse først. "
         "Spør brukeren etter et program, en app, en nettside, et gratis nettverktøy, tips eller hvordan man gjør noe "
         "(f.eks. «jeg trenger et program som kan redigere bilder og er gratis på nett»), bruk ALDRI open_folder – "
         "bruk reply_only og anbefal trygge, kjente alternativer. "
@@ -204,6 +247,132 @@ def parse_gemini_json(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+_WIFI_SETTING_WORDS = ("innstilling",)
+
+
+def _guard_wifi_and_site_search(action: str, params: dict[str, Any], user_text: str) -> tuple[str, dict[str, Any]]:
+    """Correct Gemini misroutes seen in real use (Wi-Fi status/switching and site searches).
+
+    Only uses the user's own words via the offline router; never weakens safety guards.
+    """
+    text = str(user_text or "")
+    lower = text.lower()
+
+    # 1. Site search on Finn/Yr/Wikipedia/NRK: make sure site + query are passed
+    site_search = match_site_search(text)
+    if site_search is not None and site_search.params.get("query"):
+        site = str(params.get("site") or "").strip().lower()
+        url = str(params.get("url") or "").strip().lower()
+        wanted = site_search.params["site"]
+        same_site = site in (wanted, f"{wanted}.no", f"{wanted}.org") or (
+            action == "open_url" and bool(url) and wanted in url
+        )
+        if action in ("reply", "reply_only") or (action == "open_url" and (same_site or not (site or url))):
+            merged = dict(site_search.params)
+            gem_query = str(params.get("query") or "").strip() if action == "open_url" else ""
+            if gem_query and same_site:
+                merged["query"] = gem_query
+            return "open_url", merged
+
+    # 2. Explicit Wi-Fi switch request: never let it become open_setting / reply
+    wifi_target = extract_wifi_switch_target(text)
+    if wifi_target and action in ("reply", "reply_only", "open_setting", "network_help", "switch_wifi", "system_status"):
+        gem_ssid = str(params.get("ssid") or params.get("network") or "").strip() if action == "switch_wifi" else ""
+        chosen = wifi_target
+        if gem_ssid:
+            # Prefer whichever captured more of the spoken name (Gemini may truncate "telia 5g" to "telia")
+            if is_fastest_request(gem_ssid) and not is_fastest_request(wifi_target):
+                chosen = gem_ssid
+            elif len(gem_ssid) > len(wifi_target) and gem_ssid.lower() in lower:
+                chosen = gem_ssid
+        if is_fastest_request(chosen):
+            chosen = "fastest"
+        return "switch_wifi", {"ssid": chosen}
+
+    # 2b. Follow-up "kan du bytte det for meg" without a target: show status + saved networks
+    if action in ("open_setting", "reply", "reply_only") and re.search(
+        r"\b(?:bytt|bytte)\s+(?:det|nettverket|nettverk|wifi|wi-fi)\b", lower
+    ) and not extract_wifi_switch_target(text):
+        if action != "open_setting" or str(params.get("setting") or "").strip().lower() in ("wifi", "network", "internet", ""):
+            return "network_help", {}
+
+    # 3. Wi-Fi / internet status check: report status instead of opening Windows settings
+    if action == "open_setting" and str(params.get("setting") or "").strip().lower() in ("wifi", "network", "internet"):
+        if not any(w in lower for w in _WIFI_SETTING_WORDS) and is_wifi_status_request(text):
+            return "network_help", {}
+    if action in ("reply", "reply_only") and lower.strip(" ?.!") in (
+        "sjekk wi-fi", "sjekk wifi", "sjekk internett", "sjekk nettverk", "sjekk nettverket",
+    ):
+        return "network_help", {}
+    return action, params
+
+
+
+def _guard_organize_photos(action: str, params: dict[str, Any], user_text: str) -> tuple[str, dict[str, Any]]:
+    """Route clear copy/move-photos-to-folder requests to organize_photos, even if Gemini replied otherwise."""
+    local = match_organize_photos(user_text)
+    if local is None:
+        if action == "organize_photos":
+            cleaned = dict(params)
+            mode = str(cleaned.get("mode") or "copy").strip().lower()
+            # Only move when the user explicitly said so
+            if mode in ("move", "flytt", "flytte") and re.search('\\b(?:flytt|flytte|flytter)\\b', (user_text or "").lower()):
+                cleaned["mode"] = "move"
+            else:
+                cleaned["mode"] = "copy"
+            return action, cleaned
+        return action, params
+    merged = dict(local.params)
+    if action == "organize_photos":
+        # Keep a folder name Gemini extracted if the local rules found none
+        gem_folder = str(params.get("folder_name") or params.get("folder") or "").strip()
+        if "folder_name" not in merged and gem_folder:
+            merged["folder_name"] = gem_folder
+        # Keep filters Gemini found only when the sentence is not a pronoun follow-up
+        if not merged.get("use_last_search"):
+            for key in ("year", "year_from", "year_to", "month", "month_from", "month_to", "season"):
+                if key not in merged and params.get(key) not in (None, ""):
+                    merged[key] = params[key]
+    return "organize_photos", merged
+
+def _guard_turn_on_wifi(action: str, params: dict[str, Any], user_text: str) -> tuple[str, dict[str, Any]]:
+    """Override Gemini misroutes when the user clearly asked to turn Wi-Fi / internet back on."""
+    text = str(user_text or "")
+    if not is_turn_on_wifi_request(text):
+        return action, params
+    if action in ("turn_on_wifi", "network_help", "reply", "reply_only", "system_status"):
+        return "turn_on_wifi", {}
+    if action == "switch_wifi":
+        ssid = str(params.get("ssid") or params.get("network") or "").strip()
+        if not ssid or is_generic_wifi_target(ssid):
+            return "turn_on_wifi", {}
+    if action == "open_setting" and str(params.get("setting") or "").strip().lower() in ("wifi", "network", "internet", ""):
+        if not any(w in text.lower() for w in _WIFI_SETTING_WORDS):
+            return "turn_on_wifi", {}
+    return action, params
+
+
+def _guard_hidden_photos(action: str, params: dict[str, Any], user_text: str) -> tuple[str, dict[str, Any]]:
+    """Hidden photos are skipped by default unless the user explicitly mentions 'skjult'."""
+    lower = " ".join(str(user_text or "").lower().split())
+    mentions_hidden = "skjult" in lower
+    cleaned = dict(params)
+
+    if action in ("search_photos", "organize_photos"):
+        if not mentions_hidden:
+            cleaned.pop("include_hidden", None)
+        elif asks_for_hidden_photos(user_text) and cleaned.get("include_hidden") is not False:
+            cleaned["include_hidden"] = True
+        return action, cleaned
+
+    if asks_for_hidden_photos(user_text) and action in ("open_folder", "find_files"):
+        if action == "open_folder" and str(cleaned.get("folder") or "").strip().lower() != "pictures":
+            return action, cleaned
+        if not re.search(r"\b(?:kopier|kopiere|flytt|flytte|slett|slette|skjul)\b", lower):
+            return "search_photos", {"include_hidden": True}
+    return action, cleaned
+
+
 def normalize_gemini_intent(parsed: Any, user_text: str, local: RoutedIntent) -> RoutedIntent:
     """Map Gemini JSON to a safe RoutedIntent; guard against invalid audio_control or bare Google opens."""
     if not isinstance(parsed, dict):
@@ -211,6 +380,10 @@ def normalize_gemini_intent(parsed: Any, user_text: str, local: RoutedIntent) ->
     action = str(parsed.get("action") or "reply").strip()
     params = parsed.get("params") if isinstance(parsed.get("params"), dict) else {}
     reply_no = str(parsed.get("reply_no") or "").strip()
+    action, params = _guard_turn_on_wifi(action, dict(params), user_text)
+    action, params = _guard_wifi_and_site_search(action, params, user_text)
+    action, params = _guard_organize_photos(action, params, user_text)
+    action, params = _guard_hidden_photos(action, params, user_text)
     if action in ("reply_only", "reply"):
         return RoutedIntent(action="reply", params={}, reply_no=reply_no or local.reply_no, source="gemini")
     if action == "open_url":
@@ -257,7 +430,9 @@ class GeminiProvider:
         if not api_key:
             return None
         model = get_gemini_model()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        # Send the key in a header, not in the URL query, so errors/URLs never contain it.
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        auth_headers = {"x-goog-api-key": api_key}
         body = json.dumps(payload).encode("utf-8")
 
         max_attempts = len(self.RETRY_DELAYS) + 1
@@ -267,7 +442,7 @@ class GeminiProvider:
                 try:
                     import requests  # type: ignore[import-not-found]
 
-                    resp = requests.post(url, json=payload, timeout=timeout)
+                    resp = requests.post(url, json=payload, headers=auth_headers, timeout=timeout)
                     if resp.status_code == 200:
                         return resp.json()
                     self._logger.warning("Gemini HTTP %s (attempt %d)", resp.status_code, attempt + 1)
@@ -276,13 +451,16 @@ class GeminiProvider:
                     req = urllib.request.Request(
                         url,
                         data=body,
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", **auth_headers},
                         method="POST",
                     )
                     with urllib.request.urlopen(req, timeout=timeout) as response:
                         return json.loads(response.read().decode("utf-8"))
             except (urllib.error.URLError, OSError, ValueError, Exception) as exc:
-                self._logger.warning("Gemini request error (attempt %d): %s", attempt + 1, exc)
+                from config.redaction import redact_secrets
+
+                self._logger.warning("Gemini request error (attempt %d): %s: %s", attempt + 1, type(exc).__name__,
+                                     redact_secrets(str(exc)))
 
             if not retryable or attempt >= len(self.RETRY_DELAYS):
                 break
